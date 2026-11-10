@@ -1,0 +1,61 @@
+# agentctl
+
+A small, dependency-free tool for running several coding agents (Codex CLI, Antigravity, or anything with a CLI) in parallel on one machine, and landing their pull requests safely. It was built while one reviewer agent (Claude Code) managed two to four delegate agents on a single 4-vCPU VM that also hosts a live dev server and the CI runners.
+
+It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay with you or your reviewer agent. It handles the bookkeeping that went wrong in practice:
+
+| Problem seen in practice | What agentctl does |
+| --- | --- |
+| Who is running what lived in one session's memory and `/tmp` scripts; a restart lost it | One JSON file per run in `~/.agentctl/runs/`; `status` rebuilds the picture from PIDs, logs and `gh` |
+| A waiter checked a CI run before the rerun registered, and reported a stale result | `queue` finds its own dispatched run by event, creation time and head SHA before waiting |
+| Parallel branches each added "the next" Flyway migration, and the numbers collided | `queue` renumbers a branch's **new** migrations above the base's highest at merge time, by exact file name, and moves test pins (`target("N")`) only in files the branch changed |
+| A headless agent died on one refused shell command and still reported `SUCCESS` | `status` and `wait` show `denied` for Antigravity runs that ended on a refused command |
+| Leftover test databases filled the disk and broke a deploy | `disk` lists stopped containers and unused volumes next to free space |
+| A PR's head moved while CI ran | `queue` refuses to merge unless the head is the commit CI tested |
+
+## Commands
+
+```
+agentctl launch NAME --agent codex|agy|<custom> --brief BRIEF.md --dir WORKTREE [--model M] [--effort E] [--home H]
+agentctl adopt  NAME --agent A --pid PID --log LOG [--dir WORKTREE]   # track a run started some other way
+agentctl status [--active]                                          # name, agent, model, status, time, quiet time, branch, PR
+agentctl wait   NAME [--stall-minutes 30]                            # block until done; print the result (agy: status + denied actions)
+agentctl queue  PR [PR...]                                           # one at a time: merge base in, renumber, push, CI, merge
+agentctl disk                                                        # free space, stopped containers, unused volumes
+```
+
+`queue` stops at the first problem: a merge conflict (it names the files), a red CI run (it prints the failing tests), or a moved head. Fix the problem and rerun it with the remaining PRs.
+
+## Config: `~/.agentctl/config.json`
+
+```json
+{
+  "repo": "/path/to/main/checkout",
+  "base": "dev",
+  "workflow": "ci.yml",
+  "dispatch_inputs": {"pr_number": "{pr}", "head_sha": "{sha}"},
+  "migration_dir": "backend/src/main/resources/db/migration",
+  "migration_test_dir": "backend/src/test",
+  "max_load": 8.0,
+  "agents": {
+    "codex": {"defaults": {"model": "gpt-6.1-sol", "effort": "medium"}}
+  }
+}
+```
+
+- `queue` assumes CI is a `workflow_dispatch` workflow that takes the PR number and head SHA, run from the base branch. That keeps secrets and runner code on the trusted branch. Leave `migration_dir` empty to skip renumbering.
+- Agents are command templates. The placeholders are `{model}`, `{effort}`, `{home}`, `{dir}`, `{brief}` (a path) and `{brief_text}` (the contents). Set `stdin: "brief"` to pipe the brief to the agent.
+
+## Safety notes
+
+- agentctl never kills processes and never force-pushes. It merges only through `gh pr merge` after a green run on the exact head.
+- Agents run with whatever permissions their own CLI grants. For Antigravity, `--dangerously-skip-permissions` still applies the deny list in `settings.json`, but **only plain prefix rules work** (`command(git push origin dev)`). `command(regex:...)` rules never matched in our tests. Test each deny rule with a harmless probe.
+- Branch protection on the base branch is the real backstop where your GitHub plan allows it.
+
+## Tests
+
+```
+python3 -m unittest -v test_agentctl
+```
+
+The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials) and `launch` with a dummy agent.

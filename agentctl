@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""agentctl: run coding agents in parallel on one machine and land their work safely.
+
+State lives in ~/.agentctl (one JSON file per run), so a restart loses nothing.
+Commands:
+  launch NAME --agent codex|agy --brief FILE --dir DIR [--model M] [--effort E] [--home H] [--branch B]
+  adopt  NAME --agent A --pid P --log FILE [--dir DIR] [--branch B]   (track a run started elsewhere)
+  status                                                             (one line per run)
+  wait   NAME [--stall-minutes 30]                                    (block until it ends; print its result)
+  queue  PR [PR...]                                                   (update from base, renumber, CI, merge; stop on failure)
+  disk                                                                (disk, leftover containers and volumes)
+Config: ~/.agentctl/config.json (see README).
+"""
+import argparse, json, os, re, shutil, signal, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path(os.environ.get("AGENTCTL_HOME", Path.home() / ".agentctl"))
+RUNS = HOME / "runs"
+DEFAULTS = {
+    "repo": str(Path.home() / "repo"),            # main checkout (worktrees live anywhere)
+    "base": "dev",                                 # integration branch
+    "workflow": "ci.yml",                          # CI workflow file name
+    "dispatch_inputs": {"pr_number": "{pr}", "head_sha": "{sha}"},
+    "migration_dir": "",                           # e.g. backend/src/main/resources/db/migration ('' = no renumbering)
+    "migration_test_dir": "",                      # where target("N") pins live
+    "max_load": 8.0,                               # wait for the machine to calm down before dispatching CI
+    "agents": {
+        "codex": {"cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}",
+                           "-s", "danger-full-access", "-C", "{dir}", "-"],
+                  "stdin": "brief", "env": {"CODEX_HOME": "{home}"},
+                  "defaults": {"model": "gpt-6.1-sol", "effort": "medium", "home": str(Path.home() / ".codex")}},
+        "agy": {"cmd": ["agy", "-p", "{brief_text}", "--model", "{model}", "--dangerously-skip-permissions",
+                         "--output-format", "stream-json", "--print-timeout", "180m"],
+                "stdin": None, "cwd": "{dir}", "env": {},
+                "defaults": {"model": "gemini-3.8-flash-high"}},
+    },
+}
+
+
+def cfg():
+    path = HOME / "config.json"
+    c = json.loads(json.dumps(DEFAULTS))
+    if path.exists():
+        user = json.loads(path.read_text())
+        agents = user.pop("agents", {})
+        c.update(user)
+        for k, v in agents.items():
+            c["agents"].setdefault(k, {}).update(v)
+    return c
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sh(args, cwd=None, check=True, capture=True):
+    r = subprocess.run(args, cwd=cwd, text=True, capture_output=capture)
+    if check and r.returncode != 0:
+        raise SystemExit(f"command failed ({r.returncode}): {' '.join(args)}\n{r.stderr.strip()}")
+    return (r.stdout or "").strip()
+
+
+def load(name):
+    p = RUNS / f"{name}.json"
+    if not p.exists():
+        raise SystemExit(f"no run named {name}")
+    return json.loads(p.read_text())
+
+
+def save(run):
+    RUNS.mkdir(parents=True, exist_ok=True)
+    tmp = RUNS / f".{run['name']}.tmp"
+    tmp.write_text(json.dumps(run, indent=2))
+    tmp.replace(RUNS / f"{run['name']}.json")
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    try:  # a zombie child of ours counts as finished
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def git_branch(d):
+    try:
+        return sh(["git", "-C", d, "branch", "--show-current"], check=False) or None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- launch / adopt
+def cmd_launch(a):
+    c = cfg()
+    spec = c["agents"].get(a.agent) or sys.exit(f"unknown agent {a.agent}; known: {', '.join(c['agents'])}")
+    if (RUNS / f"{a.name}.json").exists() and alive(load(a.name).get("pid", 0)):
+        sys.exit(f"{a.name} is already running")
+    brief = Path(a.brief).expanduser().resolve()
+    d = str(Path(a.dir).expanduser().resolve())
+    vals = dict(spec.get("defaults", {}))
+    vals.update({k: v for k, v in {"model": a.model, "effort": a.effort, "home": a.home}.items() if v})
+    vals.update({"dir": d, "brief": str(brief), "brief_text": brief.read_text()})
+    fmt = lambda s: s.format(**vals)
+    cmd = [fmt(x) for x in spec["cmd"]]
+    if shutil.which(cmd[0]) is None and not Path(cmd[0]).exists():
+        local = Path.home() / ".local/bin" / cmd[0]
+        if local.exists():
+            cmd[0] = str(local)
+    env = dict(os.environ, **{k: fmt(v) for k, v in spec.get("env", {}).items()})
+    RUNS.mkdir(parents=True, exist_ok=True)
+    log = RUNS / f"{a.name}.log"
+    out = open(log, "a")
+    stdin = open(brief) if spec.get("stdin") == "brief" else subprocess.DEVNULL
+    p = subprocess.Popen(cmd, cwd=fmt(spec.get("cwd", "{dir}")), env=env, stdin=stdin, stdout=out,
+                         stderr=subprocess.STDOUT, start_new_session=True)
+    run = {"name": a.name, "agent": a.agent, "model": vals.get("model"), "pid": p.pid, "brief": str(brief),
+           "dir": d, "branch": a.branch or git_branch(d), "log": str(log), "started": now(),
+           "status": "running", "notes": []}
+    save(run)
+    print(f"launched {a.name}: {a.agent} pid {p.pid}, log {log}")
+
+
+def cmd_adopt(a):
+    d = str(Path(a.dir).expanduser().resolve()) if a.dir else None
+    run = {"name": a.name, "agent": a.agent, "model": a.model, "pid": a.pid, "brief": a.brief, "dir": d,
+           "branch": a.branch or (git_branch(d) if d else None), "log": str(Path(a.log).expanduser()),
+           "started": now(), "status": "running" if alive(a.pid) else "exited", "notes": ["adopted"]}
+    save(run)
+    print(f"adopted {a.name} (pid {a.pid}, {run['status']})")
+
+
+# ---------------------------------------------------------------- results
+def agy_result(log):
+    try:
+        lines = [l for l in Path(log).read_text(errors="replace").splitlines() if '"event":"result"' in l]
+    except OSError:
+        return None
+    if not lines:
+        return None
+    r = json.loads(lines[-1])["result"]
+    return {"status": r.get("status"), "denied": r.get("denied_actions"), "seconds": r.get("duration_seconds"),
+            "text": (r.get("response") or r.get("error") or "(empty response)")}
+
+
+def summary(run, chars=2500):
+    if run["agent"] == "agy":
+        r = agy_result(run["log"])
+        if r:
+            head = f"agy {r['status']} in {r['seconds']}s" + (f"; DENIED {r['denied']}" if r["denied"] else "")
+            return head + "\n" + r["text"][-chars:]
+    try:
+        return Path(run["log"]).read_text(errors="replace")[-chars:]
+    except OSError:
+        return "(no log)"
+
+
+def pr_for(branch):
+    if not branch:
+        return None
+    try:
+        out = sh(["gh", "pr", "list", "--head", branch, "--state", "all", "--json", "number,state,isDraft",
+                  "-q", '.[0]|select(.)|"#\\(.number) \\(.state)\\(if .isDraft then " draft" else "" end)"'],
+                 cwd=cfg()["repo"], check=False)
+        return out or None
+    except Exception:
+        return None
+
+
+def refresh(run):
+    if run["status"] == "running" and not alive(run["pid"]):
+        run["status"] = "exited"
+        run["ended"] = now()
+        if run["agent"] == "agy":
+            r = agy_result(run["log"])
+            if r and r["denied"]:
+                run["status"] = "denied"
+            elif not r:
+                run["status"] = "no-result"
+        save(run)
+    return run
+
+
+def cmd_status(a):
+    runs = sorted((json.loads(p.read_text()) for p in RUNS.glob("*.json")), key=lambda r: r["started"])
+    if not runs:
+        print("no runs")
+        return
+    rows = []
+    for r in runs:
+        r = refresh(r)
+        if a.active and r["status"] != "running":
+            continue
+        start = datetime.strptime(r["started"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        end = datetime.strptime(r["ended"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) if r.get("ended") else datetime.now(timezone.utc)
+        mins = int((end - start).total_seconds() // 60)
+        idle = ""
+        if r["status"] == "running":
+            try:
+                idle = f"{int((time.time() - os.path.getmtime(r['log'])) // 60)}m quiet"
+            except OSError:
+                pass
+        status = r["status"] + (" (adopted)" if "adopted" in r.get("notes", []) else "")
+        rows.append([r["name"], r["agent"], r.get("model") or "", status, f"{mins}m", idle,
+                     r.get("branch") or "", pr_for(r.get("branch")) or ""])
+    widths = [max(len(str(x[i])) for x in rows + [["NAME", "AGENT", "MODEL", "STATUS", "TIME", "LOG", "BRANCH", "PR"]]) for i in range(8)]
+    for row in [["NAME", "AGENT", "MODEL", "STATUS", "TIME", "LOG", "BRANCH", "PR"]] + rows:
+        print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+
+
+def cmd_wait(a):
+    run = load(a.name)
+    while True:
+        run = refresh(load(a.name))
+        if run["status"] != "running":
+            break
+        if run["agent"] == "agy" and agy_result(run["log"]):
+            break
+        try:
+            quiet = time.time() - os.path.getmtime(run["log"])
+        except OSError:
+            quiet = 0
+        if quiet > a.stall_minutes * 60:
+            print(f"STALLED: {a.name} log unchanged for {int(quiet // 60)} minutes (pid {run['pid']} alive)")
+            sys.exit(2)
+        time.sleep(30)
+    print(f"{a.name}: {run['status']} ({run['agent']}, branch {run.get('branch')}, PR {pr_for(run.get('branch')) or 'none'})")
+    print(summary(run))
+
+
+# ---------------------------------------------------------------- migrations
+MIG = re.compile(r"^V(\d+)__(.+\.sql)$")
+
+
+def migrations_at(repo, ref, mdir):
+    out = sh(["git", "-C", repo, "ls-tree", "--name-only", ref, mdir + "/"], check=False)
+    return {Path(p).name for p in out.splitlines() if MIG.match(Path(p).name)}
+
+
+def renumber(worktree, base_ref, mdir, tdir):
+    """Give this branch's new migrations numbers above the base's highest, keeping their order.
+    Returns {old: new}. Exact file names are used, never patterns."""
+    base = migrations_at(worktree, base_ref, mdir)
+    base_max = max((int(MIG.match(n).group(1)) for n in base), default=0)
+    mine = sorted((n for n in os.listdir(Path(worktree) / mdir) if MIG.match(n) and n not in base),
+                  key=lambda n: int(MIG.match(n).group(1)))
+    mapping, nxt = {}, base_max + 1
+    for name in mine:
+        old = int(MIG.match(name).group(1))
+        if old > base_max and old >= nxt:  # already above the base and in order: keep it
+            nxt = old + 1
+            continue
+        new_name = f"V{nxt}__{MIG.match(name).group(2)}"
+        sh(["git", "-C", worktree, "mv", f"{mdir}/{name}", f"{mdir}/{new_name}"])
+        mapping[old] = nxt
+        nxt += 1
+    if mapping and tdir:
+        # Tests pinning target("old") to one of OUR migrations must follow it. Pins to the
+        # base's own versions stay valid and are left alone.
+        # Only files this branch changed: the base's own tests may pin the same number to the
+        # base's migration (both sides had a V69, for example).
+        changed = sh(["git", "-C", worktree, "diff", "--name-only", f"{base_ref}...HEAD", "--", tdir], check=False)
+        for rel in changed.splitlines():
+            path = Path(worktree, rel)
+            if not path.exists() or path.suffix not in (".java", ".kt", ".py", ".ts", ".sql"):
+                continue
+            text = path.read_text()
+            new = re.sub(r'target\("(\d+)"\)',
+                         lambda m: f'target("{mapping.get(int(m.group(1)), m.group(1))}")'
+                         if int(m.group(1)) in mapping else m.group(0), text)
+            if new != text:
+                path.write_text(new)
+                sh(["git", "-C", worktree, "add", str(path)])
+    return mapping, base_max
+
+
+# ---------------------------------------------------------------- queue
+def worktree_for(repo, branch):
+    out = sh(["git", "-C", repo, "worktree", "list", "--porcelain"])
+    cur = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            cur = line.split(" ", 1)[1]
+        elif line == f"branch refs/heads/{branch}":
+            return cur
+    return None
+
+
+def ci_idle(c):
+    n = sh(["gh", "run", "list", "--workflow", c["workflow"], "-L", "8", "--json", "status",
+            "-q", '[.[]|select(.status!="completed")]|length'], cwd=c["repo"])
+    load1 = float(Path("/proc/loadavg").read_text().split()[0])
+    return n == "0" and load1 < c["max_load"]
+
+
+def wait_idle(c, label):
+    shown = False
+    while not ci_idle(c):
+        if not shown:
+            print(f"  waiting for CI and machine to be idle ({label})", flush=True)
+            shown = True
+        time.sleep(60)
+
+
+def dispatch(c, pr, sha):
+    since = time.time() - 5
+    args = ["gh", "workflow", "run", c["workflow"], "--ref", c["base"]]
+    for k, v in c["dispatch_inputs"].items():
+        args += ["-f", f"{k}={v.format(pr=pr, sha=sha)}"]
+    sh(args, cwd=c["repo"])
+    for _ in range(40):
+        time.sleep(15)
+        runs = json.loads(sh(["gh", "run", "list", "--workflow", c["workflow"], "-L", "10", "--json",
+                              "databaseId,event,createdAt,displayTitle"], cwd=c["repo"]))
+        for r in runs:
+            created = datetime.strptime(r["createdAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+            if r["event"] == "workflow_dispatch" and created >= since and (sha in r["displayTitle"] or f"#{pr}" in r["displayTitle"]):
+                return r["databaseId"]
+    raise SystemExit(f"PR #{pr}: dispatched CI run not found")
+
+
+def wait_run(c, rid):
+    while True:
+        s = sh(["gh", "run", "view", str(rid), "--json", "status,conclusion", "-q", '.status+" "+.conclusion'], cwd=c["repo"])
+        if s.startswith("completed"):
+            return s.split(" ", 1)[1]
+        time.sleep(60)
+
+
+def failed_summary(c, rid):
+    out = sh(["gh", "run", "view", str(rid), "--log-failed"], cwd=c["repo"], check=False)
+    keep = [l for l in out.splitlines() if re.search(r"##\[error\]|<<< (FAILURE|ERROR)|FAIL |Tests run:.*(Failures: [1-9]|Errors: [1-9])", l)
+            and "\x1b[36;1m" not in l]
+    return "\n".join(l[:300] for l in keep[:12])
+
+
+def cmd_queue(a):
+    c = cfg()
+    repo = c["repo"]
+    for pr in a.prs:
+        info = json.loads(sh(["gh", "pr", "view", str(pr), "--json", "headRefName,state,isDraft"], cwd=repo))
+        if info["state"] != "OPEN":
+            print(f"PR #{pr}: {info['state']}, skipping")
+            continue
+        branch = info["headRefName"]
+        wt = worktree_for(repo, branch) or sys.exit(f"PR #{pr}: no local worktree for {branch}")
+        if sh(["git", "-C", wt, "status", "--porcelain"]):
+            sys.exit(f"PR #{pr}: worktree {wt} has uncommitted changes; stopping")
+        print(f"PR #{pr} ({branch})", flush=True)
+        sh(["git", "-C", wt, "fetch", "-q", "origin", c["base"]])
+        r = subprocess.run(["git", "-C", wt, "merge", "--no-edit", "-q", f"origin/{c['base']}"], text=True, capture_output=True)
+        if r.returncode != 0:
+            conflicts = sh(["git", "-C", wt, "diff", "--name-only", "--diff-filter=U"], check=False)
+            sys.exit(f"PR #{pr}: merge conflict with {c['base']}; resolve in {wt} and rerun:\n{conflicts}")
+        if c["migration_dir"]:
+            mapping, base_max = renumber(wt, f"origin/{c['base']}", c["migration_dir"], c["migration_test_dir"])
+            if mapping:
+                sh(["git", "-C", wt, "commit", "-qm", f"chore(db): renumber migrations after {c['base']}'s V{base_max}\n\n"
+                    + "\n".join(f"V{o} -> V{n}" for o, n in mapping.items())])
+                print(f"  renumbered {', '.join(f'V{o}->V{n}' for o, n in mapping.items())}")
+        sh(["git", "-C", wt, "push", "-q", "origin", branch])
+        if info["isDraft"]:
+            sh(["gh", "pr", "ready", str(pr)], cwd=repo, check=False)
+        sha = sh(["git", "-C", wt, "rev-parse", "HEAD"])
+        wait_idle(c, f"before #{pr}")
+        rid = dispatch(c, pr, sha)
+        print(f"  CI run {rid}", flush=True)
+        result = wait_run(c, rid)
+        if result != "success":
+            print(f"PR #{pr}: CI {result}; not merged. Queue stopped.\n{failed_summary(c, rid)}")
+            sys.exit(1)
+        if sh(["gh", "pr", "view", str(pr), "--json", "headRefOid", "-q", ".headRefOid"], cwd=repo) != sha:
+            sys.exit(f"PR #{pr}: head moved during CI; not merged. Queue stopped.")
+        sh(["gh", "pr", "merge", str(pr), "--merge"], cwd=repo)
+        print(f"  merged", flush=True)
+        time.sleep(60)
+        wait_idle(c, f"{c['base']} after #{pr}")
+        last = sh(["gh", "run", "list", "--workflow", c["workflow"], "-L", "1", "--json", "displayTitle,conclusion",
+                   "-q", '.[0].displayTitle+" "+.[0].conclusion'], cwd=repo)
+        print(f"  {c['base']} after #{pr}: {last}", flush=True)
+    print("QUEUE DONE")
+
+
+# ---------------------------------------------------------------- disk
+def cmd_disk(a):
+    print(sh(["df", "-h", "/"]).splitlines()[-1])
+    if shutil.which("docker") is None:
+        return
+    print(sh(["docker", "system", "df"], check=False))
+    exited = sh(["docker", "ps", "-a", "--filter", "status=exited", "--format", "{{.Names}}\t{{.Status}}"], check=False)
+    if exited:
+        print("\nstopped containers (remove your own with: docker rm -f -v NAME):")
+        print(exited)
+    dangling = sh(["docker", "volume", "ls", "-qf", "dangling=true"], check=False).split()
+    print(f"\nunused volumes: {len(dangling)} (anonymous ones: docker volume prune -f)")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="agentctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    l = s.add_parser("launch")
+    l.add_argument("name"); l.add_argument("--agent", required=True); l.add_argument("--brief", required=True)
+    l.add_argument("--dir", required=True); l.add_argument("--model"); l.add_argument("--effort"); l.add_argument("--home")
+    l.add_argument("--branch")
+    l.set_defaults(fn=cmd_launch)
+    d = s.add_parser("adopt")
+    d.add_argument("name"); d.add_argument("--agent", required=True); d.add_argument("--pid", type=int, required=True)
+    d.add_argument("--log", required=True); d.add_argument("--dir"); d.add_argument("--branch"); d.add_argument("--model")
+    d.add_argument("--brief")
+    d.set_defaults(fn=cmd_adopt)
+    st = s.add_parser("status"); st.add_argument("--active", action="store_true"); st.set_defaults(fn=cmd_status)
+    w = s.add_parser("wait"); w.add_argument("name"); w.add_argument("--stall-minutes", type=int, default=30); w.set_defaults(fn=cmd_wait)
+    q = s.add_parser("queue"); q.add_argument("prs", nargs="+", type=int); q.set_defaults(fn=cmd_queue)
+    k = s.add_parser("disk"); k.set_defaults(fn=cmd_disk)
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
