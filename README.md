@@ -8,7 +8,7 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | --- | --- |
 | Who is running what lived in one session's memory and `/tmp` scripts; a restart lost it | One JSON file per run in `~/.agentctl/runs/`; `status` rebuilds the picture from PIDs, logs and `gh` |
 | A waiter checked a CI run before the rerun registered, and reported a stale result | `queue` finds its own dispatched run by event, creation time and head SHA before waiting |
-| Parallel branches each added "the next" Flyway migration, and the numbers collided | `queue` renumbers a branch's **new** migrations above the base's highest at merge time, by exact file name, and moves test pins (`target("N")`) only in files the branch changed |
+| Parallel branches each added "the next" Flyway migration, and the numbers collided | `queue` gives a branch's **new** migrations the next free numbers above the base's highest at merge time (placeholders like V90 are compacted, so there are no gaps), by exact file name, and moves test pins (`target("N")`) only in files the branch changed |
 | A headless agent died on one refused shell command and still reported `SUCCESS` | `status` and `wait` show `denied` for Antigravity runs that ended on a refused command |
 | Leftover test databases filled the disk and broke a deploy | `disk` lists stopped containers and unused volumes next to free space |
 | A PR's head moved while CI ran | `queue` refuses to merge unless the head is the commit CI tested |

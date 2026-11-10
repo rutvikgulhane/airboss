@@ -62,12 +62,20 @@ class RenumberTest(unittest.TestCase):
         self.assertEqual(mapping, {2: 70})
         self.assertIn("V2__base_2.sql", self.names()); self.assertIn("V70__ours_dup.sql", self.names())
 
-    def test_already_above_base_is_left_alone(self):
-        write(self.repo, f"{M}/V75__ours.sql")
+    def test_placeholder_numbers_are_compacted(self):
+        # The #232 case: a V90 placeholder while the base is at V69 becomes V70, with no gap.
+        write(self.repo, f"{M}/V90__ours.sql"); write(self.repo, f"{M}/V95__ours_b.sql")
+        self.commit()
+        mapping, _ = ac.renumber(self.repo, "base", M, T)
+        self.assertEqual(mapping, {90: 70, 95: 71})
+        self.assertIn("V70__ours.sql", self.names()); self.assertIn("V71__ours_b.sql", self.names())
+
+    def test_already_next_free_is_left_alone(self):
+        write(self.repo, f"{M}/V70__ours.sql")
         self.commit()
         mapping, _ = ac.renumber(self.repo, "base", M, T)
         self.assertEqual(mapping, {})
-        self.assertIn("V75__ours.sql", self.names())
+        self.assertIn("V70__ours.sql", self.names())
 
     def test_no_new_migrations(self):
         write(self.repo, "README", "x"); self.commit()

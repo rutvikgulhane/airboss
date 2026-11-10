@@ -300,7 +300,7 @@ def migrations_at(repo, ref, mdir):
 
 
 def renumber(worktree, base_ref, mdir, tdir):
-    """Give this branch's new migrations numbers above the base's highest, keeping their order.
+    """Give this branch's new migrations the next free numbers above the base's highest, keeping their order.
     Returns {old: new}. Exact file names are used, never patterns."""
     base = migrations_at(worktree, base_ref, mdir)
     base_max = max((int(MIG.match(n).group(1)) for n in base), default=0)
@@ -309,9 +309,10 @@ def renumber(worktree, base_ref, mdir, tdir):
     mapping, nxt = {}, base_max + 1
     for name in mine:
         old = int(MIG.match(name).group(1))
-        if old > base_max and old >= nxt:  # already above the base and in order: keep it
-            nxt = old + 1
+        if old == nxt:  # already the next free number
+            nxt += 1
             continue
+        # Placeholders (e.g. V90 while the base is at V77) are compacted too, so the history has no gaps.
         new_name = f"V{nxt}__{MIG.match(name).group(2)}"
         sh(["git", "-C", worktree, "mv", f"{mdir}/{name}", f"{mdir}/{new_name}"])
         mapping[old] = nxt
