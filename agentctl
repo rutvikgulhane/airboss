@@ -25,15 +25,21 @@ DEFAULTS = {
     "migration_dir": "",                           # e.g. backend/src/main/resources/db/migration ('' = no renumbering)
     "migration_test_dir": "",                      # where target("N") pins live
     "max_load": 8.0,                               # wait for the machine to calm down before dispatching CI
+    "max_running": 2,                              # delegates at once (launch --force overrides)
     "agents": {
         "codex": {"cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}",
                            "-s", "danger-full-access", "-C", "{dir}", "-"],
-                  "stdin": "brief", "env": {"CODEX_HOME": "{home}"},
+                  "stdin": "brief", "env": {"CODEX_HOME": "{home}"}, "result": "log", "liveness": "pid",
                   "defaults": {"model": "gpt-6.1-sol", "effort": "medium", "home": str(Path.home() / ".codex")}},
         "agy": {"cmd": ["agy", "-p", "{brief_text}", "--model", "{model}", "--dangerously-skip-permissions",
                          "--output-format", "stream-json", "--print-timeout", "180m"],
-                "stdin": None, "cwd": "{dir}", "env": {},
+                "stdin": None, "cwd": "{dir}", "env": {}, "result": "agy", "liveness": "pid",
                 "defaults": {"model": "gemini-3.8-flash-high"}},
+        # Cursor replaces its own process when it auto-updates mid-run: judge liveness by who holds the log.
+        "cursor": {"cmd": ["cursor-agent", "-p", "--force", "--trust", "--sandbox", "disabled", "--model", "{model}",
+                            "--output-format", "stream-json", "--workspace", "{dir}", "{brief_text}"],
+                   "stdin": None, "cwd": "{dir}", "env": {}, "result": "cursor", "liveness": "log-holder",
+                   "defaults": {"model": "grok-4.7-high"}},
     },
 }
 
@@ -87,6 +93,31 @@ def alive(pid):
         return True
 
 
+def log_held(log):
+    """True if any process has the log open (survives agents that replace their own process)."""
+    target = os.path.realpath(log)
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                if os.path.realpath(f"/proc/{pid}/fd/{fd}") == target:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def spec_of(run):
+    return cfg()["agents"].get(run["agent"], {})
+
+
+def run_alive(run):
+    if alive(run.get("pid", 0)):
+        return True
+    return spec_of(run).get("liveness") == "log-holder" and log_held(run["log"])
+
+
 def git_branch(d):
     try:
         return sh(["git", "-C", d, "branch", "--show-current"], check=False) or None
@@ -98,13 +129,19 @@ def git_branch(d):
 def cmd_launch(a):
     c = cfg()
     spec = c["agents"].get(a.agent) or sys.exit(f"unknown agent {a.agent}; known: {', '.join(c['agents'])}")
-    if (RUNS / f"{a.name}.json").exists() and alive(load(a.name).get("pid", 0)):
+    if (RUNS / f"{a.name}.json").exists() and run_alive(load(a.name)):
         sys.exit(f"{a.name} is already running")
+    running = [r for r in (json.loads(p.read_text()) for p in RUNS.glob("*.json")) if r["status"] == "running" and run_alive(r)] if RUNS.exists() else []
+    if len(running) >= c.get("max_running", 99) and not a.force:
+        sys.exit(f"{len(running)} delegates already running ({', '.join(r['name'] for r in running)}); limit {c['max_running']} (use --force)")
     brief = Path(a.brief).expanduser().resolve()
     d = str(Path(a.dir).expanduser().resolve())
     vals = dict(spec.get("defaults", {}))
     vals.update({k: v for k, v in {"model": a.model, "effort": a.effort, "home": a.home}.items() if v})
     vals.update({"dir": d, "brief": str(brief), "brief_text": brief.read_text()})
+    allowed = spec.get("allowed_models")
+    if allowed and not any(re.fullmatch(x, vals.get("model", "")) for x in allowed):
+        sys.exit(f"model {vals.get('model')} is not allowed for {a.agent} (allowed: {allowed})")
     fmt = lambda s: s.format(**vals)
     cmd = [fmt(x) for x in spec["cmd"]]
     if shutil.which(cmd[0]) is None and not Path(cmd[0]).exists():
@@ -129,7 +166,8 @@ def cmd_adopt(a):
     d = str(Path(a.dir).expanduser().resolve()) if a.dir else None
     run = {"name": a.name, "agent": a.agent, "model": a.model, "pid": a.pid, "brief": a.brief, "dir": d,
            "branch": a.branch or (git_branch(d) if d else None), "log": str(Path(a.log).expanduser()),
-           "started": now(), "status": "running" if alive(a.pid) else "exited", "notes": ["adopted"]}
+           "started": now(), "status": "running", "notes": ["adopted"]}
+    run["status"] = "running" if run_alive(run) else "exited"
     save(run)
     print(f"adopted {a.name} (pid {a.pid}, {run['status']})")
 
@@ -147,8 +185,24 @@ def agy_result(log):
             "text": (r.get("response") or r.get("error") or "(empty response)")}
 
 
+def cursor_result(log):
+    try:
+        lines = [l for l in Path(log).read_text(errors="replace").splitlines() if '"type":"result"' in l]
+    except OSError:
+        return None
+    if not lines:
+        return None
+    r = json.loads(lines[-1])
+    return {"status": r.get("subtype"), "error": r.get("is_error"), "text": r.get("result") or "(empty result)"}
+
+
 def summary(run, chars=2500):
-    if run["agent"] == "agy":
+    kind = spec_of(run).get("result")
+    if kind == "cursor":
+        r = cursor_result(run["log"])
+        if r:
+            return f"cursor {r['status']}" + (" (error)" if r["error"] else "") + "\n" + r["text"][-chars:]
+    if kind == "agy":
         r = agy_result(run["log"])
         if r:
             head = f"agy {r['status']} in {r['seconds']}s" + (f"; DENIED {r['denied']}" if r["denied"] else "")
@@ -172,10 +226,13 @@ def pr_for(branch):
 
 
 def refresh(run):
-    if run["status"] == "running" and not alive(run["pid"]):
+    if run["status"] == "running" and not run_alive(run):
         run["status"] = "exited"
         run["ended"] = now()
-        if run["agent"] == "agy":
+        kind = spec_of(run).get("result")
+        if kind == "cursor" and not cursor_result(run["log"]):
+            run["status"] = "no-result"
+        if kind == "agy":
             r = agy_result(run["log"])
             if r and r["denied"]:
                 run["status"] = "denied"
@@ -218,7 +275,8 @@ def cmd_wait(a):
         run = refresh(load(a.name))
         if run["status"] != "running":
             break
-        if run["agent"] == "agy" and agy_result(run["log"]):
+        kind = spec_of(run).get("result")
+        if (kind == "agy" and agy_result(run["log"])) or (kind == "cursor" and cursor_result(run["log"])):
             break
         try:
             quiet = time.time() - os.path.getmtime(run["log"])
@@ -405,7 +463,7 @@ def main():
     l = s.add_parser("launch")
     l.add_argument("name"); l.add_argument("--agent", required=True); l.add_argument("--brief", required=True)
     l.add_argument("--dir", required=True); l.add_argument("--model"); l.add_argument("--effort"); l.add_argument("--home")
-    l.add_argument("--branch")
+    l.add_argument("--branch"); l.add_argument("--force", action="store_true", help="ignore max_running")
     l.set_defaults(fn=cmd_launch)
     d = s.add_parser("adopt")
     d.add_argument("name"); d.add_argument("--agent", required=True); d.add_argument("--pid", type=int, required=True)

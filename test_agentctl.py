@@ -110,7 +110,7 @@ class LaunchTest(unittest.TestCase):
         brief = Path(home, "brief.md"); brief.write_text("do the thing")
         work = tempfile.mkdtemp()
         args = type("A", (), dict(name="t1", agent="dummy", brief=str(brief), dir=work, model=None, effort=None,
-                                  home=None, branch="feat/x"))
+                                  home=None, branch="feat/x", force=False))
         ac.cmd_launch(args)
         run = ac.load("t1")
         self.assertEqual((run["agent"], run["branch"], run["status"]), ("dummy", "feat/x", "running"))
@@ -120,3 +120,44 @@ class LaunchTest(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(ac.load("t1")["status"], "exited")
         self.assertIn("brief was: do the thing", Path(run["log"]).read_text())
+
+
+class CursorAndLimitsTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"
+        Path(self.home, "config.json").write_text(json.dumps({"max_running": 1, "agents": {
+            "cursor": {"allowed_models": ["grok-[0-9.]+(-[a-z]+)*"]},
+            "dummy": {"cmd": [sys.executable, "-c", "import time; time.sleep(3)"], "stdin": None, "env": {}}}}))
+        self.brief = Path(self.home, "b.md"); self.brief.write_text("x")
+
+    def args(self, name, agent, model=None, force=False):
+        return type("A", (), dict(name=name, agent=agent, brief=str(self.brief), dir=tempfile.mkdtemp(), model=model,
+                                  effort=None, home=None, branch="b", force=force))
+
+    def test_credit_models_are_refused_for_cursor(self):
+        with self.assertRaises(SystemExit) as e:
+            ac.cmd_launch(self.args("c1", "cursor", model="gpt-6.1-sol"))
+        self.assertIn("not allowed", str(e.exception))
+
+    def test_running_limit(self):
+        ac.cmd_launch(self.args("d1", "dummy"))
+        with self.assertRaises(SystemExit) as e:
+            ac.cmd_launch(self.args("d2", "dummy"))
+        self.assertIn("already running", str(e.exception))
+        ac.cmd_launch(self.args("d3", "dummy", force=True))  # explicit override
+
+    def test_log_holder_keeps_a_replaced_process_alive(self):
+        # Cursor's auto-update: the launched PID is gone but a new process writes the same log.
+        log = Path(self.home, "c.log"); log.write_text("")
+        dead = subprocess.Popen([sys.executable, "-c", "pass"]); dead.wait()
+        holder = subprocess.Popen([sys.executable, "-c", f"f=open({str(log)!r}, 'a'); import time; time.sleep(5)"])
+        try:
+            time.sleep(0.5)
+            ac.save({"name": "c", "agent": "cursor", "pid": dead.pid, "log": str(log), "started": ac.now(), "status": "running"})
+            self.assertEqual(ac.refresh(ac.load("c"))["status"], "running")
+        finally:
+            holder.terminate(); holder.wait()
+        self.assertEqual(ac.refresh(ac.load("c"))["status"], "no-result")
+        log.write_text('{"type":"result","subtype":"success","is_error":false,"result":"done"}\n')
+        self.assertIn("cursor success", ac.summary(ac.load("c")))

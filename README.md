@@ -13,6 +13,16 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | Leftover test databases filled the disk and broke a deploy | `disk` lists stopped containers and unused volumes next to free space |
 | A PR's head moved while CI ran | `queue` refuses to merge unless the head is the commit CI tested |
 
+## Agents included
+
+| Agent | Notes |
+| --- | --- |
+| `codex` | Codex CLI, `codex exec … -s danger-full-access`. The brief goes on stdin. Add more accounts as more entries with a different `CODEX_HOME` (for example `codex2`). |
+| `agy` | Antigravity CLI with `--dangerously-skip-permissions`. Prefix deny rules in its `settings.json` still apply. The result is parsed from the stream-json `result` event, and runs that ended on a refused command show as `denied`. |
+| `cursor` | Cursor CLI (`cursor-agent -p --force --trust --sandbox disabled`). It auto-updates mid-run and replaces its own process, so a run counts as alive while **any** process holds its log. Restrict models with `allowed_models` (regexes), for example to models your plan doesn't bill as credits. |
+
+`max_running` (default 2) caps how many delegates run at once. `launch --force` overrides it.
+
 ## Commands
 
 ```
