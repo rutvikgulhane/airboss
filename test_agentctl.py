@@ -207,3 +207,22 @@ class UsageTest(unittest.TestCase):
         self.snapshot(home, {"used_percent": 10.0, "resets_at": future}, {"used_percent": 85.0, "resets_at": future})
         self.assertIn("weekly 85%", ac.codex_warning(c, "cx"))
         self.assertIsNone(ac.codex_warning(c, "agy"))
+
+    def test_run_limit_use_reads_only_its_own_session(self):
+        home = tempfile.mkdtemp(); d = Path(home, "sessions/2026/11/11"); d.mkdir(parents=True)
+        def sess(name, cwd, pcts):
+            meta = {"type": "session_meta", "payload": {"cwd": cwd, "timestamp": "2020-01-01T00:00:05Z"}}
+            lines = [json.dumps(meta)] + [json.dumps({"payload": {"rate_limits": {
+                "primary": {"used_percent": p, "resets_at": 1000}, "secondary": {"used_percent": w, "resets_at": 5000}}}},
+                separators=(",", ":")) for p, w in pcts]
+            Path(d, name).write_text("\n".join(lines) + "\n")
+        sess("rollout-mine.jsonl", "/w/mine", [(10, 50), (30, 53)])
+        sess("rollout-other.jsonl", "/w/other", [(30, 53), (90, 60)])
+        c = {"agents": {"cx": {"env": {"CODEX_HOME": "{home}"}, "defaults": {"home": home}}}}
+        u = ac.run_limit_use({"agent": "cx", "dir": "/w/mine", "started": "2020-01-01T00:00:00Z"}, c)
+        self.assertEqual((u["5h"], u["weekly"], u["weekly_now"]), (20, 3, 53))
+
+    def test_claude_result_usage(self):
+        res = json.dumps({"type": "result", "subtype": "success", "usage": {"input_tokens": 60, "output_tokens": 40,
+                                                                          "cache_read_input_tokens": 5000}})
+        self.assertEqual(ac.run_tokens(self.log(res + "\n")), 100)

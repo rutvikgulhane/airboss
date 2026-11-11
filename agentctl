@@ -40,6 +40,11 @@ DEFAULTS = {
                             "--output-format", "stream-json", "--workspace", "{dir}", "{brief_text}"],
                    "stdin": None, "cwd": "{dir}", "env": {}, "result": "cursor", "liveness": "log-holder",
                    "defaults": {"model": "grok-4.7-high"}},
+        # Headless Claude Code. CLAUDE_CONFIG_DIR picks the account, and so whose usage limit the run spends.
+        "claude": {"cmd": ["claude", "-p", "{brief_text}", "--model", "{model}", "--permission-mode", "bypassPermissions",
+                            "--output-format", "stream-json", "--verbose"],
+                   "stdin": None, "cwd": "{dir}", "env": {"CLAUDE_CONFIG_DIR": "{home}"}, "result": "cursor",
+                   "liveness": "pid", "defaults": {"model": "sonnet", "home": str(Path.home() / ".claude-rutvik")}},
     },
 }
 
@@ -232,6 +237,10 @@ def refresh(run):
     if run["status"] == "running" and not run_alive(run):
         run["status"] = "exited"
         run["ended"] = now()
+        try:
+            run["limit_use"] = run_limit_use(run)
+        except (OSError, ValueError, KeyError):
+            pass
         kind = spec_of(run).get("result")
         if kind == "cursor" and not cursor_result(run["log"]):
             run["status"] = "no-result"
@@ -500,9 +509,56 @@ def run_tokens(run):
         o = json.loads(line)
         u = (o.get("result") or {}).get("usage") if o.get("event") == "result" else o.get("usage") if o.get("type") == "result" else None
         if isinstance(u, dict):
-            t = u.get("total_tokens") or (u.get("inputTokens", 0) + u.get("outputTokens", 0))
+            t = (u.get("total_tokens") or (u.get("inputTokens", 0) + u.get("outputTokens", 0))
+                 or (u.get("input_tokens", 0) + u.get("output_tokens", 0)))
             total = (total or 0) + t
     return total
+
+
+def run_limit_use(run, c=None):
+    """Percentage points of each Codex window this run used: first vs last snapshot in its own rollout files."""
+    home = codex_homes(c or cfg()).get(run.get("agent"))
+    if not home or not run.get("dir"):
+        return None
+    snaps = []
+    for f in sorted(Path(home).expanduser().glob("sessions/**/rollout-*.jsonl"), key=lambda f: f.stat().st_mtime):
+        if datetime.fromtimestamp(f.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") < run["started"]:
+            continue
+        with open(f, errors="replace") as fh:
+            first = fh.readline()
+            if '"session_meta"' not in first or json.loads(first).get("payload", {}).get("cwd") != run["dir"]:
+                continue
+            if json.loads(first)["payload"].get("timestamp", "")[:19] < run["started"][:19]:
+                continue
+            if run.get("ended") and json.loads(first)["payload"].get("timestamp", "")[:19] > run["ended"][:19]:
+                continue
+            for line in fh:
+                if '"rate_limits"' in line and re.search(r'"primary":\s*\{', line):
+                    o = json.loads(line)
+                    lim = o.get("payload", {}).get("rate_limits") or (o.get("payload", {}).get("info") or {}).get("rate_limits")
+                    if not lim:
+                        def find(x):
+                            if isinstance(x, dict):
+                                if isinstance(x.get("rate_limits"), dict):
+                                    return x["rate_limits"]
+                                for v in x.values():
+                                    r = find(v)
+                                    if r:
+                                        return r
+                        lim = find(o)
+                    if lim and lim.get("primary"):
+                        snaps.append(lim)
+    if not snaps:
+        return None
+    out = {}
+    for key, label in (("primary", "5h"), ("secondary", "weekly")):
+        a, b = snaps[0].get(key) or {}, snaps[-1].get(key) or {}
+        if abs((a.get("resets_at") or 0) - (b.get("resets_at") or 0)) < 900:
+            out[label] = round(b.get("used_percent", 0) - a.get("used_percent", 0), 1)
+        else:
+            out[label] = f"window rolled over (now {b.get('used_percent', 0):.0f}%)"
+    out["weekly_now"] = (snaps[-1].get("secondary") or {}).get("used_percent")
+    return out
 
 
 def codex_homes(c):
@@ -536,6 +592,19 @@ def cmd_usage(a):
     print(f"\nTokens by agent over the last {a.days} day(s) (agentctl runs only; cache reads excluded):")
     for (agent, model), (n, t) in sorted(rows.items(), key=lambda kv: -kv[1][1]):
         print(f"  {agent:8} {model:24} {n:3} runs  {t:>12,} tokens")
+    codex_runs = []
+    for p in sorted(RUNS.glob("*.json"), key=lambda p: json.loads(p.read_text())["started"]) if RUNS.exists() else []:
+        r = json.loads(p.read_text())
+        if r.get("started", "") >= since and r["agent"] in codex_homes(c):
+            codex_runs.append(r)
+    if codex_runs:
+        print("\nCodex runs (percentage points of each window used, from the run's own snapshots):")
+        for r in codex_runs:
+            u = r.get("limit_use") or run_limit_use(r, c)
+            t = run_tokens(r)
+            pts = lambda v: f"+{v:g}" if isinstance(v, (int, float)) else v
+            use = f"5h {pts(u['5h'])}  weekly {pts(u['weekly'])}  (weekly now {u['weekly_now']:.0f}%)" if u else "no snapshot"
+            print(f"  {r['started'][5:16]}  {r['agent']:7} {r['name']:22} {(t or 0):>10,} tokens  {use}")
     print("\nNot visible here: agy and Cursor quota (no limit is published; see the vendor dashboards).")
 
 

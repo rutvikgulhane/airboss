@@ -33,7 +33,7 @@ agentctl status [--active]                                          # name, agen
 agentctl wait   NAME [--stall-minutes 30]                            # block until done; print the result (agy: status + denied actions)
 agentctl queue  PR [PR...]                                           # one at a time: merge base in, renumber, push, CI, merge
 agentctl disk                                                        # free space, stopped containers, unused volumes
-agentctl usage [--days 7]                                            # Codex limits per account, tokens per agent and model
+agentctl usage [--days 7]                                            # Codex limits per account and per run (% points of 5h/weekly used), tokens per agent
 ```
 
 `queue` stops at the first problem: a merge conflict (it names the files), a red CI run (it prints the failing tests), or a moved head. Fix the problem and rerun it with the remaining PRs.
