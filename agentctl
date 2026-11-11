@@ -12,7 +12,7 @@ Commands:
 Config: ~/.agentctl/config.json (see README).
 """
 import argparse, json, os, re, shutil, signal, subprocess, sys, time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOME = Path(os.environ.get("AGENTCTL_HOME", Path.home() / ".agentctl"))
@@ -134,6 +134,9 @@ def cmd_launch(a):
     running = [r for r in (json.loads(p.read_text()) for p in RUNS.glob("*.json")) if r["status"] == "running" and run_alive(r)] if RUNS.exists() else []
     if len(running) >= c.get("max_running", 99) and not a.force:
         sys.exit(f"{len(running)} delegates already running ({', '.join(r['name'] for r in running)}); limit {c['max_running']} (use --force)")
+    warn = codex_warning(c, a.agent)
+    if warn and not a.force:
+        sys.exit(f"{warn}; the run would likely stop mid-slice (use --force to launch anyway)")
     brief = Path(a.brief).expanduser().resolve()
     d = str(Path(a.dir).expanduser().resolve())
     vals = dict(spec.get("defaults", {}))
@@ -445,6 +448,109 @@ def cmd_queue(a):
 
 
 # ---------------------------------------------------------------- disk
+# ---------------------------------------------------------------- usage
+def codex_limits(home):
+    """Latest rate-limit snapshot Codex wrote for this account (5-hour and weekly windows)."""
+    files = sorted(Path(home).expanduser().glob("sessions/**/rollout-*.jsonl"), key=lambda f: f.stat().st_mtime)
+    for f in reversed(files[-20:]):
+        snap = None
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                if '"rate_limits"' in line and re.search(r'"primary":\s*\{', line):
+                    snap = line
+        if snap:
+            def find(x):
+                if isinstance(x, dict):
+                    if isinstance(x.get("rate_limits"), dict):
+                        return x["rate_limits"]
+                    for v in x.values():
+                        r = find(v)
+                        if r:
+                            return r
+            lim = find(json.loads(snap))
+            if lim and lim.get("primary"):
+                return lim, datetime.fromtimestamp(f.stat().st_mtime, timezone.utc)
+    return None, None
+
+
+def window(w):
+    if not w:
+        return "?"
+    left = w.get("resets_at", 0) - datetime.now(timezone.utc).timestamp()
+    pct = w.get("used_percent", 0)
+    if left <= 0:
+        return f"{pct:.0f}% (window reset since)"
+    reset = datetime.fromtimestamp(w["resets_at"], timezone.utc).strftime("%a %H:%M UTC")
+    return f"{pct:.0f}% (resets {reset})"
+
+
+def run_tokens(run):
+    """Total tokens a run used, from its log: Codex 'tokens used', agy/Cursor stream-json usage."""
+    try:
+        text = Path(run["log"]).read_text(errors="replace")
+    except (OSError, KeyError, TypeError):
+        return None
+    m = re.findall(r"^tokens used\n([\d,]+)", text, re.M)
+    if m:
+        return sum(int(x.replace(",", "")) for x in m)
+    total = None
+    for line in text.splitlines():
+        if not line.startswith("{") or '"usage"' not in line:
+            continue
+        o = json.loads(line)
+        u = (o.get("result") or {}).get("usage") if o.get("event") == "result" else o.get("usage") if o.get("type") == "result" else None
+        if isinstance(u, dict):
+            t = u.get("total_tokens") or (u.get("inputTokens", 0) + u.get("outputTokens", 0))
+            total = (total or 0) + t
+    return total
+
+
+def codex_homes(c):
+    homes = {}
+    for name, spec in c["agents"].items():
+        h = spec.get("defaults", {}).get("home")
+        if spec.get("env", {}).get("CODEX_HOME") and h:
+            homes[name] = h
+    return homes
+
+
+def cmd_usage(a):
+    c = cfg()
+    print("Codex accounts (latest snapshot Codex recorded):")
+    for name, home in codex_homes(c).items():
+        lim, seen = codex_limits(home)
+        if not lim:
+            print(f"  {name:8} no rate-limit snapshot yet")
+            continue
+        print(f"  {name:8} 5-hour {window(lim.get('primary'))}  weekly {window(lim.get('secondary'))}"
+              f"  [as of {seen.strftime('%m-%d %H:%M UTC')}]")
+    since = (datetime.now(timezone.utc) - timedelta(days=a.days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = {}
+    for p in sorted(RUNS.glob("*.json")) if RUNS.exists() else []:
+        r = json.loads(p.read_text())
+        if r.get("started", "") < since:
+            continue
+        k = (r["agent"], r.get("model") or "?")
+        n, t = rows.get(k, (0, 0))
+        rows[k] = (n + 1, t + (run_tokens(r) or 0))
+    print(f"\nTokens by agent over the last {a.days} day(s) (agentctl runs only; cache reads excluded):")
+    for (agent, model), (n, t) in sorted(rows.items(), key=lambda kv: -kv[1][1]):
+        print(f"  {agent:8} {model:24} {n:3} runs  {t:>12,} tokens")
+    print("\nNot visible here: agy and Cursor quota (no limit is published; see the vendor dashboards).")
+
+
+def codex_warning(c, agent):
+    home = codex_homes(c).get(agent)
+    if not home:
+        return None
+    lim, _ = codex_limits(home)
+    if not lim:
+        return None
+    hot = [f"{label} {w['used_percent']:.0f}%" for label, w in (("5-hour", lim.get("primary")), ("weekly", lim.get("secondary")))
+           if w and w.get("used_percent", 0) >= 80 and w.get("resets_at", 0) > datetime.now(timezone.utc).timestamp()]
+    return f"{agent} is at {', '.join(hot)} of its limit" if hot else None
+
+
 def cmd_disk(a):
     print(sh(["df", "-h", "/"]).splitlines()[-1])
     if shutil.which("docker") is None:
@@ -464,7 +570,7 @@ def main():
     l = s.add_parser("launch")
     l.add_argument("name"); l.add_argument("--agent", required=True); l.add_argument("--brief", required=True)
     l.add_argument("--dir", required=True); l.add_argument("--model"); l.add_argument("--effort"); l.add_argument("--home")
-    l.add_argument("--branch"); l.add_argument("--force", action="store_true", help="ignore max_running")
+    l.add_argument("--branch"); l.add_argument("--force", action="store_true", help="ignore max_running and the Codex limit check")
     l.set_defaults(fn=cmd_launch)
     d = s.add_parser("adopt")
     d.add_argument("name"); d.add_argument("--agent", required=True); d.add_argument("--pid", type=int, required=True)
@@ -475,6 +581,7 @@ def main():
     w = s.add_parser("wait"); w.add_argument("name"); w.add_argument("--stall-minutes", type=int, default=30); w.set_defaults(fn=cmd_wait)
     q = s.add_parser("queue"); q.add_argument("prs", nargs="+", type=int); q.set_defaults(fn=cmd_queue)
     k = s.add_parser("disk"); k.set_defaults(fn=cmd_disk)
+    u = s.add_parser("usage"); u.add_argument("--days", type=int, default=7); u.set_defaults(fn=cmd_usage)
     a = p.parse_args()
     a.fn(a)
 

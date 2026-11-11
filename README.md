@@ -11,6 +11,7 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | Parallel branches each added "the next" Flyway migration, and the numbers collided | `queue` gives a branch's **new** migrations the next free numbers above the base's highest at merge time (placeholders like V90 are compacted, so there are no gaps), by exact file name, and moves test pins (`target("N")`) only in files the branch changed |
 | A headless agent died on one refused shell command and still reported `SUCCESS` | `status` and `wait` show `denied` for Antigravity runs that ended on a refused command |
 | Leftover test databases filled the disk and broke a deploy | `disk` lists stopped containers and unused volumes next to free space |
+| A Codex account ran out of its weekly limit mid-slice | `usage` shows each Codex account's 5-hour and weekly %, and tokens per agent; `launch` refuses a Codex account at 80% or more of a live window (`--force` overrides) |
 | A PR's head moved while CI ran | `queue` refuses to merge unless the head is the commit CI tested |
 
 ## Agents included
@@ -32,6 +33,7 @@ agentctl status [--active]                                          # name, agen
 agentctl wait   NAME [--stall-minutes 30]                            # block until done; print the result (agy: status + denied actions)
 agentctl queue  PR [PR...]                                           # one at a time: merge base in, renumber, push, CI, merge
 agentctl disk                                                        # free space, stopped containers, unused volumes
+agentctl usage [--days 7]                                            # Codex limits per account, tokens per agent and model
 ```
 
 `queue` stops at the first problem: a merge conflict (it names the files), a red CI run (it prints the failing tests), or a moved head. Fix the problem and rerun it with the remaining PRs.

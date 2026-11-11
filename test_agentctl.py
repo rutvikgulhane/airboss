@@ -169,3 +169,41 @@ class CursorAndLimitsTest(unittest.TestCase):
         self.assertEqual(ac.refresh(ac.load("c"))["status"], "no-result")
         log.write_text('{"type":"result","subtype":"success","is_error":false,"result":"done"}\n')
         self.assertIn("cursor success", ac.summary(ac.load("c")))
+
+
+class UsageTest(unittest.TestCase):
+    def log(self, text):
+        f = Path(tempfile.mkdtemp(), "run.log"); f.write_text(text)
+        return {"log": str(f)}
+
+    def test_codex_tokens_used_summed_across_resumes(self):
+        self.assertEqual(ac.run_tokens(self.log("x\ntokens used\n1,200\nmore\ntokens used\n300\n")), 1500)
+
+    def test_agy_counts_result_total_not_steps(self):
+        step = json.dumps({"event": "step_update", "step_update": {"usage": {"total_tokens": 40}}})
+        res = json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"total_tokens": 100}}})
+        self.assertEqual(ac.run_tokens(self.log(f"{step}\n{res}\n")), 100)
+
+    def test_cursor_result_usage(self):
+        res = json.dumps({"type": "result", "usage": {"inputTokens": 70, "outputTokens": 30, "cacheReadTokens": 9999}})
+        self.assertEqual(ac.run_tokens(self.log(res + "\n")), 100)
+
+    def test_no_usage_is_none(self):
+        self.assertIsNone(ac.run_tokens(self.log("nothing here\n")))
+
+    def snapshot(self, home, primary, secondary):
+        d = Path(home, "sessions/2026/11/11"); d.mkdir(parents=True, exist_ok=True)
+        lim = {"primary": primary, "secondary": secondary}
+        Path(d, "rollout-a.jsonl").write_text(json.dumps({"payload": {"rate_limits": {"primary": None}}}) + "\n"
+                                              + json.dumps({"payload": {"info": None, "rate_limits": lim}}) + "\n")
+
+    def test_limits_read_and_warning_only_for_live_windows(self):
+        home = tempfile.mkdtemp(); future = time.time() + 3600; past = time.time() - 60
+        c = {"agents": {"cx": {"env": {"CODEX_HOME": "{home}"}, "defaults": {"home": home}}}}
+        self.snapshot(home, {"used_percent": 95.0, "resets_at": past}, {"used_percent": 40.0, "resets_at": future})
+        lim, _ = ac.codex_limits(home)
+        self.assertEqual(lim["secondary"]["used_percent"], 40.0)
+        self.assertIsNone(ac.codex_warning(c, "cx"))       # the hot window already reset
+        self.snapshot(home, {"used_percent": 10.0, "resets_at": future}, {"used_percent": 85.0, "resets_at": future})
+        self.assertIn("weekly 85%", ac.codex_warning(c, "cx"))
+        self.assertIsNone(ac.codex_warning(c, "agy"))
