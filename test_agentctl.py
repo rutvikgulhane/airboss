@@ -226,3 +226,16 @@ class UsageTest(unittest.TestCase):
         res = json.dumps({"type": "result", "subtype": "success", "usage": {"input_tokens": 60, "output_tokens": 40,
                                                                           "cache_read_input_tokens": 5000}})
         self.assertEqual(ac.run_tokens(self.log(res + "\n")), 100)
+
+
+class QueueLockTest(unittest.TestCase):
+    def test_second_queue_waits_for_the_first(self):
+        home = tempfile.mkdtemp()
+        holder = subprocess.Popen([sys.executable, "-c", f"import fcntl,time;f=open('{home}/queue.lock','w');fcntl.flock(f,fcntl.LOCK_EX);time.sleep(2)"])
+        time.sleep(0.5)
+        env = dict(os.environ, AGENTCTL_HOME=home)
+        start = time.time()
+        r = subprocess.run([sys.executable, str(HERE / "agentctl"), "queue", "999999"], env=env, capture_output=True, text=True, timeout=30)
+        holder.wait()
+        self.assertIn("another queue is running", r.stdout)
+        self.assertGreaterEqual(time.time() - start, 1.0)

@@ -11,7 +11,7 @@ Commands:
   disk                                                                (disk, leftover containers and volumes)
 Config: ~/.agentctl/config.json (see README).
 """
-import argparse, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, fcntl, json, os, re, shutil, signal, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -410,6 +410,14 @@ def failed_summary(c, rid):
 
 
 def cmd_queue(a):
+    # One queue at a time: two queues renumber migrations against the same dev and race for runners.
+    HOME.mkdir(parents=True, exist_ok=True)
+    lock = open(HOME / "queue.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another queue is running; waiting for it to finish", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
     c = cfg()
     repo = c["repo"]
     for pr in a.prs:
