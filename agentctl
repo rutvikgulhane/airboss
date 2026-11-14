@@ -288,7 +288,10 @@ def cmd_wait(a):
         if run["status"] != "running":
             break
         kind = spec_of(run).get("result")
-        if (kind == "agy" and agy_result(run["log"])) or (kind == "cursor" and cursor_result(run["log"])):
+        # Headless Claude can emit a result line, then resume when its own background task finishes,
+        # so a pid-liveness agent is done only when its process exits.
+        pid_only = spec_of(run).get("liveness") == "pid"
+        if not pid_only and ((kind == "agy" and agy_result(run["log"])) or (kind == "cursor" and cursor_result(run["log"]))):
             break
         try:
             quiet = time.time() - os.path.getmtime(run["log"])
