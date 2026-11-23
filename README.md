@@ -1,6 +1,22 @@
 # agentctl
 
-A small, dependency-free tool for running several coding agents (Codex CLI, Antigravity, or anything with a CLI) in parallel on one machine, and landing their pull requests safely. It was built while one reviewer agent (Claude Code) managed two to four delegate agents on a single 4-vCPU VM that also hosts a live dev server and the CI runners.
+A small, dependency-free tool for running several coding agents (Claude Code, Codex CLI, Cursor CLI, Antigravity, or anything with a CLI) in parallel on one machine, and landing their pull requests safely. One Python file, no packages to install. It was built while one reviewer agent (Claude Code) managed two to four delegate agents on a single small cloud VM.
+
+## Quick start
+
+Needs Python 3.9+, `git` and the GitHub CLI (`gh`, signed in), plus whichever agent CLIs you use.
+
+```
+curl -fsSLo ~/.local/bin/agentctl https://raw.githubusercontent.com/OWNER/REPO/main/agentctl
+chmod +x ~/.local/bin/agentctl
+mkdir -p ~/.agentctl && echo '{"repo": "'$HOME'/myproject", "base": "main", "workflow": "ci.yml"}' > ~/.agentctl/config.json
+
+git -C ~/myproject worktree add ../wt-login -b feat/login
+agentctl launch login --agent claude --brief brief.md --dir ../wt-login   # start a delegate
+agentctl status                                                           # what's running, idle or done
+agentctl wait login                                                       # block until it finishes
+agentctl queue 42 43                                                      # merge PRs one by one after green CI
+```
 
 It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay with you or your reviewer agent. It handles the bookkeeping that went wrong in practice:
 
@@ -20,6 +36,7 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | --- | --- |
 | `codex` | Codex CLI, `codex exec … -s danger-full-access`. The brief goes on stdin. Add more accounts as more entries with a different `CODEX_HOME` (for example `codex2`). |
 | `agy` | Antigravity CLI with `--dangerously-skip-permissions`. Prefix deny rules in its `settings.json` still apply. The result is parsed from the stream-json `result` event, and runs that ended on a refused command show as `denied`. |
+| `claude` | Claude Code headless (`claude -p --permission-mode bypassPermissions`). `--home` sets `CLAUDE_CONFIG_DIR`, which picks the account, and so whose usage limit the run spends. |
 | `cursor` | Cursor CLI (`cursor-agent -p --force --trust --sandbox disabled`). It auto-updates mid-run and replaces its own process, so a run counts as alive while **any** process holds its log. Restrict models with `allowed_models` (regexes), for example to models your plan doesn't bill as credits. |
 
 `max_running` (default 2) caps how many delegates run at once. `launch --force` overrides it.
@@ -71,3 +88,7 @@ python3 -m unittest -v test_agentctl
 ```
 
 The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials) and `launch` with a dummy agent.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Use it, change it, ship it, no permission needed.

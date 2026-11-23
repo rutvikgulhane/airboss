@@ -3,11 +3,12 @@
 
 State lives in ~/.agentctl (one JSON file per run), so a restart loses nothing.
 Commands:
-  launch NAME --agent codex|agy --brief FILE --dir DIR [--model M] [--effort E] [--home H] [--branch B]
+  launch NAME --agent codex|agy|cursor|claude --brief FILE --dir DIR [--model M] [--effort E] [--home H] [--branch B]
   adopt  NAME --agent A --pid P --log FILE [--dir DIR] [--branch B]   (track a run started elsewhere)
   status                                                             (one line per run)
   wait   NAME [--stall-minutes 30]                                    (block until it ends; print its result)
   queue  PR [PR...]                                                   (update from base, renumber, CI, merge; stop on failure)
+  usage  [--days 7]                                                   (Codex limits per account, tokens per agent)
   disk                                                                (disk, leftover containers and volumes)
 Config: ~/.agentctl/config.json (see README).
 """
@@ -44,7 +45,7 @@ DEFAULTS = {
         "claude": {"cmd": ["claude", "-p", "{brief_text}", "--model", "{model}", "--permission-mode", "bypassPermissions",
                             "--output-format", "stream-json", "--verbose"],
                    "stdin": None, "cwd": "{dir}", "env": {"CLAUDE_CONFIG_DIR": "{home}"}, "result": "cursor",
-                   "liveness": "pid", "defaults": {"model": "sonnet", "home": str(Path.home() / ".claude-rutvik")}},
+                   "liveness": "pid", "defaults": {"model": "sonnet", "home": str(Path.home() / ".claude")}},
     },
 }
 
