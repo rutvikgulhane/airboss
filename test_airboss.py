@@ -1,10 +1,10 @@
-"""Tests for agentctl's renumbering and run registry. Run: python3 -m unittest -v test_agentctl"""
+"""Tests for airboss's renumbering and run registry. Run: python3 -m unittest -v test_airboss"""
 import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-loader = importlib.machinery.SourceFileLoader("agentctl", str(HERE / "agentctl"))
-spec = importlib.util.spec_from_loader("agentctl", loader)
+loader = importlib.machinery.SourceFileLoader("airboss", str(HERE / "airboss"))
+spec = importlib.util.spec_from_loader("airboss", loader)
 ac = importlib.util.module_from_spec(spec)
 loader.exec_module(ac)
 
@@ -104,8 +104,31 @@ class RegistryTest(unittest.TestCase):
             p.terminate(); p.wait()
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+class HomeTest(unittest.TestCase):
+    def home_for(self, env=None, dirs=()):
+        base = tempfile.mkdtemp()
+        for d in dirs:
+            os.makedirs(os.path.join(base, d))
+        e = {k: v for k, v in os.environ.items() if k not in ("AIRBOSS_HOME", "AGENTCTL_HOME")}
+        e.update(env or {}, HOME=base)
+        out = subprocess.run([sys.executable, "-c", f"import importlib.machinery as m, importlib.util as u;"
+                              f"l=m.SourceFileLoader('a', {str(HERE / 'airboss')!r});s=u.spec_from_loader('a', l);"
+                              f"x=u.module_from_spec(s);l.exec_module(x);print(x.HOME)"],
+                             env=e, capture_output=True, text=True, check=True).stdout.strip()
+        return out.replace(base, "~")
+
+    def test_new_install_uses_airboss_dir(self):
+        self.assertEqual(self.home_for(), "~/.airboss")
+
+    def test_existing_agentctl_setup_keeps_working(self):
+        self.assertEqual(self.home_for(dirs=[".agentctl"]), "~/.agentctl")
+        self.assertEqual(self.home_for(dirs=[".agentctl", ".airboss"]), "~/.airboss")
+
+    def test_env_overrides_old_and_new(self):
+        self.assertEqual(self.home_for({"AGENTCTL_HOME": "/x"}), "/x")
+        self.assertEqual(self.home_for({"AIRBOSS_HOME": "/y", "AGENTCTL_HOME": "/x"}), "/y")
+
 
 
 class LaunchTest(unittest.TestCase):
@@ -233,9 +256,13 @@ class QueueLockTest(unittest.TestCase):
         home = tempfile.mkdtemp()
         holder = subprocess.Popen([sys.executable, "-c", f"import fcntl,time;f=open('{home}/queue.lock','w');fcntl.flock(f,fcntl.LOCK_EX);time.sleep(2)"])
         time.sleep(0.5)
-        env = dict(os.environ, AGENTCTL_HOME=home)
+        env = dict(os.environ, AIRBOSS_HOME=home)
         start = time.time()
-        r = subprocess.run([sys.executable, str(HERE / "agentctl"), "queue", "999999"], env=env, capture_output=True, text=True, timeout=30)
+        r = subprocess.run([sys.executable, str(HERE / "airboss"), "queue", "999999"], env=env, capture_output=True, text=True, timeout=30)
         holder.wait()
         self.assertIn("another queue is running", r.stdout)
         self.assertGreaterEqual(time.time() - start, 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

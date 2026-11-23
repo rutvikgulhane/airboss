@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""agentctl: run coding agents in parallel on one machine and land their work safely.
+"""airboss: run coding agents in parallel on one machine and land their work safely.
 
-State lives in ~/.agentctl (one JSON file per run), so a restart loses nothing.
+State lives in ~/.airboss (one JSON file per run), so a restart loses nothing.
 Commands:
   launch NAME --agent codex|agy|cursor|claude --brief FILE --dir DIR [--model M] [--effort E] [--home H] [--branch B]
   adopt  NAME --agent A --pid P --log FILE [--dir DIR] [--branch B]   (track a run started elsewhere)
@@ -10,13 +10,22 @@ Commands:
   queue  PR [PR...]                                                   (update from base, renumber, CI, merge; stop on failure)
   usage  [--days 7]                                                   (Codex limits per account, tokens per agent)
   disk                                                                (disk, leftover containers and volumes)
-Config: ~/.agentctl/config.json (see README).
+Config: ~/.airboss/config.json (see README).
 """
 import argparse, fcntl, json, os, re, shutil, signal, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-HOME = Path(os.environ.get("AGENTCTL_HOME", Path.home() / ".agentctl"))
+def _home():
+    # AGENTCTL_HOME and ~/.agentctl are the tool's former name; existing setups keep working.
+    env = os.environ.get("AIRBOSS_HOME") or os.environ.get("AGENTCTL_HOME")
+    if env:
+        return Path(env)
+    new, old = Path.home() / ".airboss", Path.home() / ".agentctl"
+    return old if old.exists() and not new.exists() else new
+
+
+HOME = _home()
 RUNS = HOME / "runs"
 DEFAULTS = {
     "repo": str(Path.home() / "repo"),            # main checkout (worktrees live anywhere)
@@ -601,7 +610,7 @@ def cmd_usage(a):
         k = (r["agent"], r.get("model") or "?")
         n, t = rows.get(k, (0, 0))
         rows[k] = (n + 1, t + (run_tokens(r) or 0))
-    print(f"\nTokens by agent over the last {a.days} day(s) (agentctl runs only; cache reads excluded):")
+    print(f"\nTokens by agent over the last {a.days} day(s) (airboss runs only; cache reads excluded):")
     for (agent, model), (n, t) in sorted(rows.items(), key=lambda kv: -kv[1][1]):
         print(f"  {agent:8} {model:24} {n:3} runs  {t:>12,} tokens")
     codex_runs = []
@@ -646,7 +655,7 @@ def cmd_disk(a):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="agentctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(prog="airboss", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)
     l = s.add_parser("launch")
     l.add_argument("name"); l.add_argument("--agent", required=True); l.add_argument("--brief", required=True)
