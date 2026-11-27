@@ -19,6 +19,9 @@ airboss launch login --agent claude --brief brief.md --dir ../wt-login   # start
 airboss status                                                           # what's running, idle or done
 airboss wait login                                                       # block until it finishes
 airboss queue 42 43                                                      # merge PRs one by one after green CI
+airboss queue --detach 42 43                                             # same queue, in its own session
+airboss queue status                                                     # running, done or stopped
+airboss wait queue                                                       # block until that queue ends
 ```
 
 It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay with you or your reviewer agent. It handles the bookkeeping that went wrong in practice:
@@ -32,6 +35,10 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | Leftover test databases filled the disk and broke a deploy | `disk` lists stopped containers and unused volumes next to free space |
 | A Codex account ran out of its weekly limit mid-slice | `usage` shows each Codex account's 5-hour and weekly %, and tokens per agent; `launch` refuses a Codex account at 80% or more of a live window (`--force` overrides) |
 | A PR's head moved while CI ran | `queue` refuses to merge unless the head is the commit CI tested |
+| A queue runs through CI and the merge, long enough that the shell which started it is killed at its time limit | `queue --detach` runs it in its own session and returns; the state file and log live in `~/.airboss/queue/`. `queue status` and `wait queue` follow it |
+| A PR was queued ahead of a later PR that already contains its commits, and the queue stopped on a merge conflict the later PR had already resolved | `queue` skips it (`contained in #N; lands with it`), merges the later PR, and reports whether GitHub marked the earlier one merged. It does not force-merge or close the skipped PR |
+| A PR's base branch is another queued PR's branch | `queue` says so and processes the PRs in ancestry order, parent first |
+| Waiting for this machine to go idle only delays the queue when CI runs on hosted runners | `wait_for_idle_machine` (default false) turns the load wait back on for self-hosted runners on this same machine. `max_load` is the limit it uses |
 | Merges went one by one through `queue`, but deploys were batched by hand and nothing tracked "merged since the last deploy" | `deploy status` shows the last successful deploy, the PRs merged since, and "batch ready" at your batch size; `deploy` triggers the workflow, finds its own run and can `--wait` for it. `queue` never deploys |
 | `status` printed every run ever recorded to show the two or three live ones | `status` shows running runs plus anything finished in the last 24 h, and says how many older ones are hidden (`--all` shows them) |
 | Review rounds lived in naming conventions (`x`, `x-fix1`) and the verdicts in a separate notes file | `launch --fix-of PREV` records the round, `verdict NAME FIX\|REDO\|APPROVE` records the reviewer's call, and `status` groups the rounds under the first name |
@@ -55,8 +62,10 @@ airboss adopt  NAME --agent A --pid PID --log LOG [--dir WORKTREE]   # track a r
 airboss launch NAME … --fix-of PREV [--verdict FIX|REDO]            # next review round on the same branch (bookkeeping only)
 airboss verdict NAME FIX|REDO|APPROVE [--note TEXT]                 # record the reviewer's verdict on a run
 airboss status [--all|--active]                                    # running + last 24 h: name, agent, model, status, round, verdict, time, quiet time, branch, PR
-airboss wait   NAME [--stall-minutes 30]                            # block until done; print the result (agy: status + denied actions)
-airboss queue  PR [PR...]                                           # one at a time: merge base in, renumber, push, CI, merge
+airboss wait   NAME [--stall-minutes 30]                            # block until a run ends; print the result (agy: status + denied actions)
+airboss wait   queue [ID]                                           # block until that queue ends; non-zero if it stopped
+airboss queue  [--detach] PR [PR...]                                # one at a time: merge base in, renumber, push, CI, merge
+airboss queue  status                                               # every queue: state, current PR, step, merged, why it stopped
 airboss deploy status                                               # last successful deploy, PRs merged since, batch ready?
 airboss deploy [--force] [--wait]                                   # trigger the deploy workflow on `ref`; --wait prints the jobs' result
 airboss disk                                                        # free space, stopped containers, unused volumes
@@ -64,6 +73,10 @@ airboss usage [--days 7]                                            # Codex limi
 ```
 
 `queue` stops at the first problem: a merge conflict (it names the files), a red CI run (it prints the failing tests), or a moved head. Fix the problem and rerun it with the remaining PRs.
+
+`queue --detach` starts that same queue in a new session, with stdin from `/dev/null` and its output in `~/.airboss/queue/<id>.log`. It prints the id and the log path and returns at once. The state file next to the log records the PRs, the current PR, the step and the result, and is updated as the queue moves. `queue status` lists every queue. `wait queue` follows the one that is running, or pass an id; it prints the summary and exits non-zero if the queue stopped on a problem. One queue still runs at a time; a second one waits for the lock.
+
+Before it works on a PR, if that PR's head commit is already in a later PR in the same queue, and the later PR is not stacked on its branch, `queue` skips it with `contained in #N; lands with it`. After the later PR merges, it reports whether GitHub has marked the earlier one merged. It does not merge, close or force-push the skipped PR. If a PR's base branch is another queued PR's branch, `queue` says so and processes them in ancestry order, parent first.
 
 `status` hides runs that finished more than 24 hours ago and ends with a count of what it hid. `--all` shows every run, `--active` only the running ones. Runs that belong to a fix round are grouped under the first name, with their round and verdict (and the verdict note, if any) shown. Rounds and verdicts are bookkeeping in the run file; airboss takes no git action for them. `launch --fix-of PREV` numbers the new run (round 2, 3, …) and links it to `PREV`. Its verdict is `--verdict`, else the one already recorded on `PREV`, else `FIX`.
 
@@ -80,6 +93,7 @@ airboss usage [--days 7]                                            # Codex limi
   "migration_dir": "backend/src/main/resources/db/migration",
   "migration_test_dir": "backend/src/test",
   "max_load": 8.0,
+  "wait_for_idle_machine": false,
   "deploy": {"workflow": "deploy.yml", "ref": "main", "batch": 5},
   "agents": {
     "codex": {"defaults": {"model": "gpt-6.1-sol", "effort": "medium"}}
@@ -88,12 +102,13 @@ airboss usage [--days 7]                                            # Codex limi
 ```
 
 - `queue` assumes CI is a `workflow_dispatch` workflow that takes the PR number and head SHA, run from the base branch. That keeps secrets and runner code on the trusted branch. Leave `migration_dir` empty to skip renumbering.
+- `wait_for_idle_machine` (default false) makes `queue` wait, before it dispatches CI and again after a merge, until this workflow has no run in progress and the 1-minute load is below `max_load`. Set it when CI runs on self-hosted runners on this same machine, so a queue does not start a job while the machine is busy. With hosted runners the load here says nothing about CI, and waiting for it only delays the queue.
 - `deploy` is optional. `workflow` is the manual (`workflow_dispatch`) deploy workflow file, `ref` the branch it deploys, `batch` (default 5) how many merged PRs make a deploy worthwhile. It is separate from the CI `workflow` above, and `queue` never triggers it.
 - Agents are command templates. The placeholders are `{model}`, `{effort}`, `{home}`, `{dir}`, `{brief}` (a path) and `{brief_text}` (the contents). Set `stdin: "brief"` to pipe the brief to the agent.
 
 ## Safety notes
 
-- airboss never kills processes and never force-pushes. It merges only through `gh pr merge` after a green run on the exact head.
+- airboss never kills processes and never force-pushes. It merges only through `gh pr merge` after a green run on the exact head. A PR skipped because a later PR already contains its commits is left for GitHub to mark; airboss only reports that state after the later PR merges.
 - Agents run with whatever permissions their own CLI grants. For Antigravity, `--dangerously-skip-permissions` still applies the deny list in `settings.json`, but **only plain prefix rules work** (`command(git push origin dev)`). `command(regex:...)` rules never matched in our tests. Test each deny rule with a harmless probe.
 - Branch protection on the base branch is the real backstop where your GitHub plan allows it.
 
@@ -103,7 +118,7 @@ airboss usage [--days 7]                                            # Codex limi
 python3 -m unittest -v test_airboss
 ```
 
-The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials), `launch` with a dummy agent, the 24-hour `status` view, fix rounds and verdicts, and `deploy` (merged-since from a temp git repo, run lookup, refusal, `--wait`) with `gh` faked.
+The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials), `launch` with a dummy agent, the 24-hour `status` view, fix rounds and verdicts, `deploy` (merged-since from a temp git repo, run lookup, refusal, `--wait`) with `gh` faked, detached queues, stacked PRs, and the idle-machine switch.
 
 ## Formerly agentctl
 
