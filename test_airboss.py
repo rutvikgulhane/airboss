@@ -264,5 +264,245 @@ class QueueLockTest(unittest.TestCase):
         self.assertGreaterEqual(time.time() - start, 1.0)
 
 
+class StatusRoundsTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"
+        Path(self.home, "config.json").write_text(json.dumps({"agents": {"dummy": {
+            "cmd": [sys.executable, "-c", "pass"], "stdin": None, "env": {}}}}))
+        self.brief = Path(self.home, "b.md"); self.brief.write_text("x")
+        self._pr = ac.pr_for; ac.pr_for = lambda b: None
+        self.addCleanup(lambda: setattr(ac, "pr_for", self._pr))
+
+    def ago(self, hours):
+        return (ac.datetime.now(ac.timezone.utc) - ac.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def old_run(self, name, hours, **extra):
+        ac.save(dict({"name": name, "agent": "dummy", "pid": 0, "log": "/dev/null", "started": self.ago(hours + 1),
+                      "ended": self.ago(hours), "status": "exited", "branch": "b-" + name}, **extra))
+
+    def status(self, **kw):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ac.cmd_status(type("A", (), dict({"active": False, "all": False}, **kw)))
+        return buf.getvalue()
+
+    def test_default_hides_old_finished_runs_and_says_how_many(self):
+        self.old_run("fresh", 2); self.old_run("stale1", 30); self.old_run("stale2", 90)
+        out = self.status()
+        self.assertIn("fresh", out); self.assertNotIn("stale", out)
+        self.assertIn("2 older runs hidden", out)
+        self.assertIn("stale1", self.status(all=True)); self.assertNotIn("hidden", self.status(all=True))
+
+    def test_running_run_is_always_shown_and_active_hides_finished(self):
+        self.old_run("done", 2)
+        ac.save({"name": "live", "agent": "dummy", "pid": os.getpid(), "log": "/dev/null", "started": self.ago(80),
+                 "status": "running"})
+        self.assertIn("live", self.status())
+        out = self.status(active=True)
+        self.assertIn("live", out); self.assertNotIn("done", out)
+
+    def test_plain_status_keeps_the_old_columns(self):
+        self.old_run("solo", 1)
+        header = self.status().splitlines()[0].split()
+        self.assertEqual(header, ["NAME", "AGENT", "MODEL", "STATUS", "TIME", "LOG", "BRANCH", "PR"])
+
+    def test_nothing_recent_says_so(self):
+        self.old_run("stale", 100)
+        self.assertIn("no running or recent runs", self.status())
+
+    def launch(self, name, **kw):
+        ac.cmd_launch(type("A", (), dict(name=name, agent="dummy", brief=str(self.brief), dir=tempfile.mkdtemp(), model=None,
+                                         effort=None, home=None, branch="feat/x", force=True, **kw)))
+
+    def test_fix_round_records_lineage_and_groups_under_first_name(self):
+        self.launch("x")
+        ac.cmd_verdict(type("A", (), dict(name="x", verdict="FIX", note="rename the helper")))
+        self.launch("x-fix1", fix_of="x", verdict=None)
+        self.launch("x-fix2", fix_of="x-fix1", verdict="REDO")
+        self.launch("other")
+        for i, n in enumerate(["x", "x-fix1", "x-fix2", "other"]):  # launches within one second: spread the start times
+            r = ac.load(n); r["started"] = self.ago(4 - i); ac.save(r)
+        r2, r3 = ac.load("x-fix1"), ac.load("x-fix2")
+        self.assertEqual((r2["round"], r2["prev"], r2["round_verdict"], r2["round_note"]), (2, "x", "FIX", "rename the helper"))
+        self.assertEqual((r3["round"], r3["prev"], r3["round_verdict"]), (3, "x-fix1", "REDO"))
+        self.assertEqual(ac.load("x-fix1")["verdict"], "REDO")  # launching with --verdict marks the previous round
+        out = self.status()
+        lines = out.splitlines()
+        self.assertIn("round 2 (FIX)", out); self.assertIn("round 3 (REDO)", out)
+        self.assertIn("verdict note: rename the helper", out)
+        names = [l.split()[0] for l in lines if l.split() and l.split()[0] in ("x", "x-fix1", "x-fix2", "other")]
+        self.assertEqual(names, ["x", "x-fix1", "x-fix2", "other"])  # rounds sit together, in order
+        self.assertTrue(any(l.startswith("  x-fix1") for l in lines))  # later rounds are indented under the first name
+
+    def test_fix_of_unknown_run_and_verdict_without_fix_of_are_refused(self):
+        with self.assertRaises(SystemExit):
+            self.launch("a", fix_of="nope", verdict=None)
+        with self.assertRaises(SystemExit) as e:
+            self.launch("b", fix_of=None, verdict="FIX")
+        self.assertIn("--fix-of", str(e.exception))
+        self.assertFalse((ac.RUNS / "a.json").exists() or (ac.RUNS / "b.json").exists())
+
+    def test_verdict_replaces_note_and_shows_in_status(self):
+        self.old_run("v", 1)
+        ac.cmd_verdict(type("A", (), dict(name="v", verdict="FIX", note="n1")))
+        ac.cmd_verdict(type("A", (), dict(name="v", verdict="APPROVE", note=None)))
+        run = ac.load("v")
+        self.assertEqual(run["verdict"], "APPROVE"); self.assertNotIn("verdict_note", run)
+        self.assertIn("APPROVE", self.status())
+
+    def test_cli_verdict_accepts_lowercase_and_rejects_unknown(self):
+        self.old_run("c", 1)
+        env = dict(os.environ, AIRBOSS_HOME=self.home)
+        ok = subprocess.run([sys.executable, str(HERE / "airboss"), "verdict", "c", "approve", "--note", "lgtm"], env=env, capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr); self.assertEqual(ac.load("c")["verdict"], "APPROVE")
+        bad = subprocess.run([sys.executable, str(HERE / "airboss"), "verdict", "c", "maybe"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+
+
+class DeployTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"
+        root = tempfile.mkdtemp()
+        self.origin, self.repo = os.path.join(root, "origin.git"), os.path.join(root, "repo")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.origin], check=True)
+        subprocess.run(["git", "clone", "-q", self.origin, self.repo], check=True, capture_output=True)
+        git(self.repo, "config", "user.email", "t@t"); git(self.repo, "config", "user.name", "t")
+        git(self.repo, "checkout", "-q", "-b", "main")
+        self.commit("initial")
+        self.deployed = self.head()
+        self.set_config({"deploy": {"workflow": "deploy.yml", "ref": "main", "batch": 3}})
+        self.next_id = 100
+        self.calls, self.runs, self.run_status = [], [], {"status": "completed", "conclusion": "success"}
+        self.last_deploy = [{"databaseId": 7, "headSha": self.deployed, "createdAt": "2026-11-20T10:00:00Z", "url": "u7"}]
+        self._sh, self._sleep, self._poll = ac.sh, ac.time.sleep, ac.POLL
+        ac.sh = self.fake_sh; ac.time.sleep = lambda s: None
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        ac.sh, ac.time.sleep = self._sh, self._sleep
+
+    def set_config(self, extra):
+        Path(self.home, "config.json").write_text(json.dumps(dict({"repo": self.repo, "base": "main"}, **extra)))
+
+    def commit(self, subject, body=None):
+        args = ["commit", "-q", "--allow-empty", "-m", subject] + (["-m", body] if body else [])
+        git(self.repo, *args); git(self.repo, "push", "-q", "origin", "main")
+
+    def head(self):
+        return subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    def fake_sh(self, args, cwd=None, check=True, capture=True):
+        if args[0] != "gh":
+            return self._sh(args, cwd=cwd, check=check, capture=capture)
+        self.calls.append(args)
+        if args[1:3] == ["run", "list"]:
+            if "--status" in args:
+                return json.dumps(self.last_deploy)
+            return json.dumps(self.runs)
+        if args[1:3] == ["workflow", "run"]:
+            created = ac.datetime.now(ac.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.next_id += 1; mine = self.next_id
+            self.runs = [  # a stale dispatch on the right branch, another branch, and a push-triggered run: none are ours
+                {"databaseId": 1, "event": "workflow_dispatch", "createdAt": "2026-11-01T00:00:00Z", "headBranch": "main", "url": "u1"},
+            ] + self.runs + [
+                {"databaseId": 90, "event": "workflow_dispatch", "createdAt": created, "headBranch": "other", "url": "u90"},
+                {"databaseId": 91, "event": "push", "createdAt": created, "headBranch": "main", "url": "u91"},
+                {"databaseId": mine, "event": "workflow_dispatch", "createdAt": created, "headBranch": "main", "url": f"u{mine}"}]
+            return ""
+        if args[1:3] == ["run", "view"]:
+            if "jobs" in args:
+                return "  build: success\n  ship: success"
+            return self.run_status["status"] + " " + self.run_status["conclusion"]
+        raise AssertionError(f"unexpected gh call {args}")
+
+    def run_cmd(self, action=None, force=False, wait=False):
+        import io, contextlib
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                ac.cmd_deploy(type("A", (), dict(action=action, force=force, wait=wait)))
+        except SystemExit as e:
+            return buf.getvalue(), e
+        return buf.getvalue(), None
+
+    def test_unconfigured_explains_how(self):
+        self.set_config({})
+        _, e = self.run_cmd("status")
+        self.assertIn('"deploy"', str(e)); self.assertIn("workflow", str(e))
+
+    def merge_three(self):
+        self.commit("Merge pull request #11 from a/b", "Add the thing")
+        self.commit("Fix the bug (#12)")
+        self.commit("direct push without a number")
+        self.commit("Merge pull request #13 from a/c", "Another change")
+
+    def test_status_lists_prs_since_last_deploy_and_batch_ready(self):
+        out, _ = self.run_cmd("status")
+        self.assertIn("merged since: 0", out); self.assertIn("not yet a batch: 0 of 3", out)
+        self.assertIn("run 7", out)
+        self.merge_three()
+        out, _ = self.run_cmd("status")
+        self.assertIn("merged since: 3 (plus 1 commit without a PR number)", out)
+        self.assertIn("#11 Add the thing", out); self.assertIn("#12 Fix the bug (#12)", out); self.assertIn("#13 Another change", out)
+        self.assertIn("batch ready (3 merged, batch is 3)", out)
+        self.assertTrue(any(c[1:3] == ["run", "list"] and "--workflow" in c and c[c.index("--workflow") + 1] == "deploy.yml"
+                            and "--status" in c for c in self.calls))
+
+    def test_status_with_no_previous_deploy_counts_all_merged_prs(self):
+        self.last_deploy = []
+        orig = self.fake_sh
+        def with_pr_list(args, cwd=None, check=True, capture=True):
+            if args[:3] == ["gh", "pr", "list"]:
+                return json.dumps([{"number": 5, "title": "five"}, {"number": 2, "title": "two"}])
+            return orig(args, cwd, check, capture)
+        ac.sh = with_pr_list
+        out, _ = self.run_cmd("status")
+        self.assertIn("none found", out); self.assertIn("merged since: 2", out)
+
+    def test_deploy_refuses_when_nothing_merged_unless_forced(self):
+        out, e = self.run_cmd()
+        self.assertIn("nothing has merged", str(e)); self.assertIn("--force", str(e))
+        self.assertFalse(any(c[1:3] == ["workflow", "run"] for c in self.calls))
+        out, e = self.run_cmd(force=True)
+        self.assertIsNone(e); self.assertTrue(any(c[1:3] == ["workflow", "run"] for c in self.calls))
+
+    def test_deploy_dispatches_on_ref_and_finds_only_its_own_run(self):
+        self.merge_three()
+        self.runs = [{"databaseId": 5, "event": "workflow_dispatch", "createdAt": "2026-11-27T00:00:00Z", "headBranch": "main", "url": "u5"}]
+        out, e = self.run_cmd()
+        self.assertIsNone(e)
+        trigger = next(c for c in self.calls if c[1:3] == ["workflow", "run"])
+        self.assertEqual(trigger, ["gh", "workflow", "run", "deploy.yml", "--ref", "main"])
+        self.assertIn("deploy run 101 u101", out); self.assertIn("3 PRs", out)
+        self.assertFalse(any(c[1:3] == ["run", "view"] for c in self.calls))  # no waiting without --wait
+
+    def test_wait_prints_jobs_and_exit_status(self):
+        self.merge_three()
+        out, e = self.run_cmd(wait=True)
+        self.assertIsNone(e); self.assertIn("build: success", out); self.assertIn("deploy success", out)
+        self.run_status = {"status": "completed", "conclusion": "failure"}
+        out, e = self.run_cmd(force=True, wait=True)
+        self.assertEqual(e.code, 1); self.assertIn("deploy failure", out)
+
+    def test_missing_run_is_reported_not_guessed(self):
+        self.merge_three()
+        orig = self.fake_sh
+        def no_new_run(args, cwd=None, check=True, capture=True):
+            if args[1:3] == ["workflow", "run"]:
+                return ""
+            return orig(args, cwd, check, capture)
+        ac.sh = no_new_run
+        _, e = self.run_cmd()
+        self.assertIn("run was not found", str(e))
+
+    def test_queue_never_deploys(self):
+        src = (HERE / "airboss").read_text()
+        queue_src = src[src.index("def cmd_queue"):src.index("# ---------------------------------------------------------------- deploy")]
+        self.assertNotIn("deploy", queue_src)
+
+
 if __name__ == "__main__":
     unittest.main()
