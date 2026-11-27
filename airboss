@@ -4,10 +4,13 @@
 State lives in ~/.airboss (one JSON file per run), so a restart loses nothing.
 Commands:
   launch NAME --agent codex|agy|cursor|claude --brief FILE --dir DIR [--model M] [--effort E] [--home H] [--branch B]
+         [--fix-of PREV [--verdict FIX|REDO]]                        (a new round on the same branch; bookkeeping only)
   adopt  NAME --agent A --pid P --log FILE [--dir DIR] [--branch B]   (track a run started elsewhere)
-  status                                                             (one line per run)
+  status [--all|--active]                                            (running runs and the last 24 h; --all = history)
+  verdict NAME FIX|REDO|APPROVE [--note TEXT]                         (record the reviewer's verdict on a run)
   wait   NAME [--stall-minutes 30]                                    (block until it ends; print its result)
   queue  PR [PR...]                                                   (update from base, renumber, CI, merge; stop on failure)
+  deploy [status] [--force] [--wait]                                  (batched deploys: what merged since the last one; trigger one)
   usage  [--days 7]                                                   (Codex limits per account, tokens per agent)
   disk                                                                (disk, leftover containers and volumes)
 Config: ~/.airboss/config.json (see README).
@@ -149,6 +152,12 @@ def cmd_launch(a):
     running = [r for r in (json.loads(p.read_text()) for p in RUNS.glob("*.json")) if r["status"] == "running" and run_alive(r)] if RUNS.exists() else []
     if len(running) >= c.get("max_running", 99) and not a.force:
         sys.exit(f"{len(running)} delegates already running ({', '.join(r['name'] for r in running)}); limit {c['max_running']} (use --force)")
+    prev, fix_verdict = None, getattr(a, "verdict", None)
+    if getattr(a, "fix_of", None):
+        prev = load(a.fix_of)
+        fix_verdict = fix_verdict or (prev.get("verdict") if prev.get("verdict") in ("FIX", "REDO") else "FIX")
+    elif fix_verdict:
+        sys.exit("--verdict only makes sense together with --fix-of PREV")
     warn = codex_warning(c, a.agent)
     if warn and not a.force:
         sys.exit(f"{warn}; the run would likely stop mid-slice (use --force to launch anyway)")
@@ -176,8 +185,15 @@ def cmd_launch(a):
     run = {"name": a.name, "agent": a.agent, "model": vals.get("model"), "pid": p.pid, "brief": str(brief),
            "dir": d, "branch": a.branch or git_branch(d), "log": str(log), "started": now(),
            "status": "running", "notes": []}
+    if prev:
+        run.update({"round": prev.get("round", 1) + 1, "prev": prev["name"], "round_verdict": fix_verdict})
+        if prev.get("verdict_note"):
+            run["round_note"] = prev["verdict_note"]
+        if not prev.get("verdict"):  # launching a fix round is itself the verdict on the previous round
+            prev.update({"verdict": fix_verdict, "verdict_at": now()})
+            save(prev)
     save(run)
-    print(f"launched {a.name}: {a.agent} pid {p.pid}, log {log}")
+    print(f"launched {a.name}: {a.agent} pid {p.pid}, log {log}" + (f" (round {run['round']} of {a.fix_of}, {fix_verdict})" if prev else ""))
 
 
 def cmd_adopt(a):
@@ -264,18 +280,51 @@ def refresh(run):
     return run
 
 
+def ts(s):
+    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def root_of(run, by_name):
+    """Name of the first run of a chain of fix rounds (cycle- and gap-safe)."""
+    seen = set()
+    while run.get("prev") and run["prev"] in by_name and run["name"] not in seen:
+        seen.add(run["name"])
+        run = by_name[run["prev"]]
+    return run["name"]
+
+
 def cmd_status(a):
-    runs = sorted((json.loads(p.read_text()) for p in RUNS.glob("*.json")), key=lambda r: r["started"])
+    runs = sorted((json.loads(p.read_text()) for p in RUNS.glob("*.json")), key=lambda r: r["started"]) if RUNS.exists() else []
     if not runs:
         print("no runs")
         return
-    rows = []
+    runs = [refresh(r) for r in runs]
+    by_name = {r["name"]: r for r in runs}
+    recent = datetime.now(timezone.utc) - timedelta(hours=24)
+    def shown(r):
+        if r["status"] == "running":
+            return True
+        if a.active:
+            return False
+        return a.all or ts(r.get("ended") or r["started"]) >= recent
+    groups = {}
     for r in runs:
-        r = refresh(r)
-        if a.active and r["status"] != "running":
-            continue
-        start = datetime.strptime(r["started"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        end = datetime.strptime(r["ended"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) if r.get("ended") else datetime.now(timezone.utc)
+        groups.setdefault(root_of(r, by_name), []).append(r)
+    rows, hidden = [], 0
+    for root, members in sorted(groups.items(), key=lambda kv: min(m["started"] for m in kv[1])):
+        members.sort(key=lambda m: (m.get("round", 1), m["started"]))
+        if a.active or not any(shown(m) for m in members):
+            members_shown = [m for m in members if shown(m)]
+        else:
+            members_shown = members  # a visible group shows all its rounds
+        hidden += len(members) - len(members_shown)
+        for m in members_shown:
+            rows.append((m, root))
+    cols = ["NAME", "AGENT", "MODEL", "STATUS", "ROUND", "VERDICT", "TIME", "LOG", "BRANCH", "PR"]
+    table = []
+    for r, root in rows:
+        start = ts(r["started"])
+        end = ts(r["ended"]) if r.get("ended") else datetime.now(timezone.utc)
         mins = int((end - start).total_seconds() // 60)
         idle = ""
         if r["status"] == "running":
@@ -284,11 +333,36 @@ def cmd_status(a):
             except OSError:
                 pass
         status = r["status"] + (" (adopted)" if "adopted" in r.get("notes", []) else "")
-        rows.append([r["name"], r["agent"], r.get("model") or "", status, f"{mins}m", idle,
-                     r.get("branch") or "", pr_for(r.get("branch")) or ""])
-    widths = [max(len(str(x[i])) for x in rows + [["NAME", "AGENT", "MODEL", "STATUS", "TIME", "LOG", "BRANCH", "PR"]]) for i in range(8)]
-    for row in [["NAME", "AGENT", "MODEL", "STATUS", "TIME", "LOG", "BRANCH", "PR"]] + rows:
-        print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+        grouped = r["name"] != root or sum(1 for _, x in rows if x == root) > 1
+        rnd = f"round {r.get('round', 1)}" + (f" ({r['round_verdict']})" if r.get("round_verdict") else "") if grouped or r.get("round") else ""
+        table.append([("  " if r["name"] != root else "") + r["name"], r["agent"], r.get("model") or "", status, rnd,
+                      r.get("verdict") or "", f"{mins}m", idle, r.get("branch") or "", pr_for(r.get("branch")) or ""])
+    for i in (5, 4):  # drop ROUND / VERDICT when nothing uses them, so plain setups see the old layout
+        if not any(row[i] for row in table):
+            cols.pop(i)
+            for row in table:
+                row.pop(i)
+    if table:
+        widths = [max(len(str(x[i])) for x in table + [cols]) for i in range(len(cols))]
+        for row, (r, _) in zip([cols] + table, [(None, None)] + rows):
+            print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+            if r and r.get("verdict_note"):
+                print(f"    verdict note: {r['verdict_note']}")
+    else:
+        print("no running or recent runs")
+    if hidden:
+        print(f"({hidden} older run{'s' if hidden != 1 else ''} hidden; --all shows them)")
+
+
+def cmd_verdict(a):
+    run = load(a.name)
+    run.update({"verdict": a.verdict, "verdict_at": now()})
+    if a.note is not None:
+        run["verdict_note"] = a.note
+    elif "verdict_note" in run:
+        del run["verdict_note"]  # a new verdict replaces the old note
+    save(run)
+    print(f"{a.name}: {a.verdict}" + (f" ({a.note})" if a.note else ""))
 
 
 def cmd_wait(a):
@@ -477,6 +551,90 @@ def cmd_queue(a):
     print("QUEUE DONE")
 
 
+# ---------------------------------------------------------------- deploy
+POLL = 15  # seconds between looks for a freshly dispatched run
+PR_IN_COMMIT = [re.compile(r"Merge pull request #(\d+)"), re.compile(r"\(#(\d+)\)\s*$")]
+
+
+def deploy_cfg():
+    d = cfg().get("deploy")
+    if not d or not d.get("workflow") or not d.get("ref"):
+        raise SystemExit('deploy is not configured. Add a section to config.json, for example:\n'
+                         '  "deploy": {"workflow": "deploy.yml", "ref": "main", "batch": 5}\n'
+                         "workflow = the manual (workflow_dispatch) deploy workflow file, ref = the branch it deploys, "
+                         "batch = how many merged PRs make a deploy worthwhile (default 5).")
+    return {"batch": 5, **d}
+
+
+def deploy_state(c, d):
+    """Last successful deploy run and the PRs merged to the deploy ref since its head commit."""
+    repo, ref = c["repo"], d["ref"]
+    last = json.loads(sh(["gh", "run", "list", "--workflow", d["workflow"], "--branch", ref, "--status", "success", "-L", "1",
+                          "--json", "databaseId,headSha,createdAt,url"], cwd=repo) or "[]")
+    last = last[0] if last else None
+    prs, other = [], 0
+    if last is None:  # never deployed: everything merged counts
+        out = json.loads(sh(["gh", "pr", "list", "--state", "merged", "--base", ref, "-L", "200", "--json", "number,title"], cwd=repo) or "[]")
+        return None, [(p["number"], p["title"]) for p in sorted(out, key=lambda p: p["number"])], 0
+    sh(["git", "-C", repo, "fetch", "-q", "origin", ref], check=False)
+    if subprocess.run(["git", "-C", repo, "cat-file", "-e", last["headSha"] + "^{commit}"], capture_output=True).returncode != 0:
+        raise SystemExit(f"last deploy's commit {last['headSha'][:8]} is not in {repo}; fetch it and retry")
+    log = sh(["git", "-C", repo, "log", "--first-parent", "--reverse", "--format=%s%x1f%b%x1e", f"{last['headSha']}..origin/{ref}"])
+    for entry in filter(None, (e.strip("\n") for e in log.split("\x1e"))):
+        subject, _, body = entry.partition("\x1f")
+        m = next((x.search(subject) for x in PR_IN_COMMIT if x.search(subject)), None)
+        if not m:
+            other += 1
+            continue
+        title = subject if subject.endswith(f"(#{m.group(1)})") else next((l for l in body.splitlines() if l.strip()), subject)
+        prs.append((int(m.group(1)), title.strip()))
+    return last, prs, other
+
+
+def cmd_deploy(a):
+    c = cfg()
+    d = deploy_cfg()
+    last, prs, other = deploy_state(c, d)
+    if a.action == "status":
+        print(f"deploy workflow {d['workflow']} on {d['ref']}")
+        print(f"last successful deploy: run {last['databaseId']} ({last['createdAt']}), head {last['headSha'][:8]}" if last
+              else "last successful deploy: none found")
+        print(f"merged since: {len(prs)}" + (f" (plus {other} commit{'s' if other != 1 else ''} without a PR number)" if other else ""))
+        for n, title in prs:
+            print(f"  #{n} {title}")
+        print(f"batch ready ({len(prs)} merged, batch is {d['batch']})" if len(prs) >= d["batch"]
+              else f"not yet a batch: {len(prs)} of {d['batch']}")
+        return
+    if not prs and not a.force:
+        sys.exit(f"nothing has merged to {d['ref']} since the last deploy; not deploying (use --force to deploy anyway)")
+    print(f"deploying {d['ref']} with {d['workflow']}: {len(prs)} PR{'s' if len(prs) != 1 else ''} since the last deploy", flush=True)
+    list_runs = lambda: json.loads(sh(["gh", "run", "list", "--workflow", d["workflow"], "-L", "10", "--json",
+                                       "databaseId,event,createdAt,headBranch,url"], cwd=c["repo"]))
+    known = {r["databaseId"] for r in list_runs()}
+    since = time.time() - 5
+    sh(["gh", "workflow", "run", d["workflow"], "--ref", d["ref"]], cwd=c["repo"])
+    mine = None
+    for _ in range(40):
+        time.sleep(POLL)
+        # Our run is new (not seen before dispatch), a dispatch, on the ref, created after we asked: never just "the latest".
+        cands = [r for r in list_runs() if r["databaseId"] not in known and r["event"] == "workflow_dispatch"
+                 and r["headBranch"] == d["ref"] and ts(r["createdAt"]).timestamp() >= since]
+        if cands:
+            mine = min(cands, key=lambda r: r["createdAt"])
+            break
+    if not mine:
+        raise SystemExit("deploy was requested but its run was not found; check the Actions tab before retrying")
+    print(f"deploy run {mine['databaseId']} {mine.get('url', '')}".rstrip(), flush=True)
+    if not a.wait:
+        return
+    result = wait_run(c, mine["databaseId"])
+    print(sh(["gh", "run", "view", str(mine["databaseId"]), "--json", "jobs", "-q",
+              '.jobs[]|"  "+.name+": "+(.conclusion // .status)'], cwd=c["repo"], check=False))
+    print(f"deploy {result}")
+    if result != "success":
+        sys.exit(1)
+
+
 # ---------------------------------------------------------------- disk
 # ---------------------------------------------------------------- usage
 def codex_limits(home):
@@ -661,13 +819,24 @@ def main():
     l.add_argument("name"); l.add_argument("--agent", required=True); l.add_argument("--brief", required=True)
     l.add_argument("--dir", required=True); l.add_argument("--model"); l.add_argument("--effort"); l.add_argument("--home")
     l.add_argument("--branch"); l.add_argument("--force", action="store_true", help="ignore max_running and the Codex limit check")
+    l.add_argument("--fix-of", metavar="PREV", help="this run is the next review round of run PREV (same branch)")
+    l.add_argument("--verdict", choices=["FIX", "REDO"], help="the verdict that caused this round (default: PREV's, else FIX)")
     l.set_defaults(fn=cmd_launch)
     d = s.add_parser("adopt")
     d.add_argument("name"); d.add_argument("--agent", required=True); d.add_argument("--pid", type=int, required=True)
     d.add_argument("--log", required=True); d.add_argument("--dir"); d.add_argument("--branch"); d.add_argument("--model")
     d.add_argument("--brief")
     d.set_defaults(fn=cmd_adopt)
-    st = s.add_parser("status"); st.add_argument("--active", action="store_true"); st.set_defaults(fn=cmd_status)
+    st = s.add_parser("status")
+    st.add_argument("--active", action="store_true", help="running runs only")
+    st.add_argument("--all", action="store_true", help="every run ever recorded, not just running and the last 24 h")
+    st.set_defaults(fn=cmd_status)
+    v = s.add_parser("verdict"); v.add_argument("name"); v.add_argument("verdict", type=str.upper, choices=["FIX", "REDO", "APPROVE"])
+    v.add_argument("--note"); v.set_defaults(fn=cmd_verdict)
+    dp = s.add_parser("deploy"); dp.add_argument("action", nargs="?", choices=["status"])
+    dp.add_argument("--force", action="store_true", help="deploy even if nothing merged since the last deploy")
+    dp.add_argument("--wait", action="store_true", help="block until the deploy finishes and print its jobs")
+    dp.set_defaults(fn=cmd_deploy)
     w = s.add_parser("wait"); w.add_argument("name"); w.add_argument("--stall-minutes", type=int, default=30); w.set_defaults(fn=cmd_wait)
     q = s.add_parser("queue"); q.add_argument("prs", nargs="+", type=int); q.set_defaults(fn=cmd_queue)
     k = s.add_parser("disk"); k.set_defaults(fn=cmd_disk)

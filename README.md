@@ -32,6 +32,9 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | Leftover test databases filled the disk and broke a deploy | `disk` lists stopped containers and unused volumes next to free space |
 | A Codex account ran out of its weekly limit mid-slice | `usage` shows each Codex account's 5-hour and weekly %, and tokens per agent; `launch` refuses a Codex account at 80% or more of a live window (`--force` overrides) |
 | A PR's head moved while CI ran | `queue` refuses to merge unless the head is the commit CI tested |
+| Merges went one by one through `queue`, but deploys were batched by hand and nothing tracked "merged since the last deploy" | `deploy status` shows the last successful deploy, the PRs merged since, and "batch ready" at your batch size; `deploy` triggers the workflow, finds its own run and can `--wait` for it. `queue` never deploys |
+| `status` printed every run ever recorded to show the two or three live ones | `status` shows running runs plus anything finished in the last 24 h, and says how many older ones are hidden (`--all` shows them) |
+| Review rounds lived in naming conventions (`x`, `x-fix1`) and the verdicts in a separate notes file | `launch --fix-of PREV` records the round, `verdict NAME FIX\|REDO\|APPROVE` records the reviewer's call, and `status` groups the rounds under the first name |
 
 ## Agents included
 
@@ -49,14 +52,22 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 ```
 airboss launch NAME --agent codex|agy|<custom> --brief BRIEF.md --dir WORKTREE [--model M] [--effort E] [--home H]
 airboss adopt  NAME --agent A --pid PID --log LOG [--dir WORKTREE]   # track a run started some other way
-airboss status [--active]                                          # name, agent, model, status, time, quiet time, branch, PR
+airboss launch NAME … --fix-of PREV [--verdict FIX|REDO]            # next review round on the same branch (bookkeeping only)
+airboss verdict NAME FIX|REDO|APPROVE [--note TEXT]                 # record the reviewer's verdict on a run
+airboss status [--all|--active]                                    # running + last 24 h: name, agent, model, status, round, verdict, time, quiet time, branch, PR
 airboss wait   NAME [--stall-minutes 30]                            # block until done; print the result (agy: status + denied actions)
 airboss queue  PR [PR...]                                           # one at a time: merge base in, renumber, push, CI, merge
+airboss deploy status                                               # last successful deploy, PRs merged since, batch ready?
+airboss deploy [--force] [--wait]                                   # trigger the deploy workflow on `ref`; --wait prints the jobs' result
 airboss disk                                                        # free space, stopped containers, unused volumes
 airboss usage [--days 7]                                            # Codex limits per account and per run (% points of 5h/weekly used), tokens per agent
 ```
 
 `queue` stops at the first problem: a merge conflict (it names the files), a red CI run (it prints the failing tests), or a moved head. Fix the problem and rerun it with the remaining PRs.
+
+`status` hides runs that finished more than 24 hours ago and ends with a count of what it hid. `--all` shows every run, `--active` only the running ones. Runs that belong to a fix round are grouped under the first name, with their round and verdict (and the verdict note, if any) shown. Rounds and verdicts are bookkeeping in the run file; airboss takes no git action for them. `launch --fix-of PREV` numbers the new run (round 2, 3, …) and links it to `PREV`. Its verdict is `--verdict`, else the one already recorded on `PREV`, else `FIX`.
+
+`deploy` is for teams that merge one PR at a time but deploy in batches through a manual workflow. It needs the `deploy` config section below; without it the command prints how to add one. `deploy status` finds the last successful run of the deploy workflow on `ref` and lists the PRs merged to `ref` since that run's head commit (from the first-parent history: merge commits and squash commits that carry a PR number). `deploy` refuses when nothing merged since the last deploy (`--force` overrides), triggers the workflow on `ref`, and finds its own run: a new `workflow_dispatch` run on `ref`, created after the request, not one that was already listed. `--wait` blocks until the run completes, prints each job's result and exits non-zero unless it succeeded.
 
 ## Config: `~/.airboss/config.json`
 
@@ -69,6 +80,7 @@ airboss usage [--days 7]                                            # Codex limi
   "migration_dir": "backend/src/main/resources/db/migration",
   "migration_test_dir": "backend/src/test",
   "max_load": 8.0,
+  "deploy": {"workflow": "deploy.yml", "ref": "main", "batch": 5},
   "agents": {
     "codex": {"defaults": {"model": "gpt-6.1-sol", "effort": "medium"}}
   }
@@ -76,6 +88,7 @@ airboss usage [--days 7]                                            # Codex limi
 ```
 
 - `queue` assumes CI is a `workflow_dispatch` workflow that takes the PR number and head SHA, run from the base branch. That keeps secrets and runner code on the trusted branch. Leave `migration_dir` empty to skip renumbering.
+- `deploy` is optional. `workflow` is the manual (`workflow_dispatch`) deploy workflow file, `ref` the branch it deploys, `batch` (default 5) how many merged PRs make a deploy worthwhile. It is separate from the CI `workflow` above, and `queue` never triggers it.
 - Agents are command templates. The placeholders are `{model}`, `{effort}`, `{home}`, `{dir}`, `{brief}` (a path) and `{brief_text}` (the contents). Set `stdin: "brief"` to pipe the brief to the agent.
 
 ## Safety notes
@@ -90,7 +103,7 @@ airboss usage [--days 7]                                            # Codex limi
 python3 -m unittest -v test_airboss
 ```
 
-The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials) and `launch` with a dummy agent.
+The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials), `launch` with a dummy agent, the 24-hour `status` view, fix rounds and verdicts, and `deploy` (merged-since from a temp git repo, run lookup, refusal, `--wait`) with `gh` faked.
 
 ## Formerly agentctl
 
