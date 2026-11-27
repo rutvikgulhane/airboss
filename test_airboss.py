@@ -1,5 +1,5 @@
 """Tests for airboss's renumbering and run registry. Run: python3 -m unittest -v test_airboss"""
-import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile, time, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -500,8 +500,508 @@ class DeployTest(unittest.TestCase):
 
     def test_queue_never_deploys(self):
         src = (HERE / "airboss").read_text()
-        queue_src = src[src.index("def cmd_queue"):src.index("# ---------------------------------------------------------------- deploy")]
+        queue_src = src[src.index("# ---------------------------------------------------------------- queue"):src.index("# ---------------------------------------------------------------- deploy")]
         self.assertNotIn("deploy", queue_src)
+
+
+def captured(fn):
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            fn()
+    except SystemExit as e:
+        return buf.getvalue(), e
+    return buf.getvalue(), None
+
+
+class IdleWaitTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"
+        self._sh, self._sleep = ac.sh, ac.time.sleep
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        ac.sh, ac.time.sleep = self._sh, self._sleep
+
+    def test_default_is_off_even_when_config_omits_it(self):
+        self.assertIs(ac.DEFAULTS["wait_for_idle_machine"], False)
+        Path(self.home, "config.json").write_text(json.dumps({"repo": "/r", "max_load": 3}))
+        c = ac.cfg()
+        self.assertIs(c["wait_for_idle_machine"], False)
+        self.assertEqual(c["max_load"], 3)
+        Path(self.home, "config.json").write_text(json.dumps({"wait_for_idle_machine": True}))
+        self.assertIs(ac.cfg()["wait_for_idle_machine"], True)
+
+    def test_disabled_wait_does_not_check_load_or_ci(self):
+        def boom(*_a, **_k):
+            raise AssertionError("idle wait called gh")
+        ac.sh = boom
+        ac.wait_idle({"wait_for_idle_machine": False, "max_load": 0}, "before #1")
+
+    def test_enabled_wait_uses_ci_and_max_load(self):
+        calls, slept = [], []
+        def fake(args, cwd=None, check=True, capture=True):
+            calls.append(args)
+            return "0"
+        ac.sh = fake
+        ac.time.sleep = lambda s: slept.append(s)
+        repo = tempfile.mkdtemp()
+        c = {"wait_for_idle_machine": True, "max_load": 1e9, "workflow": "ci.yml", "repo": repo}
+        ac.wait_idle(c, "before #1")
+        self.assertEqual(slept, [])
+        self.assertTrue(any("length" in " ".join(a) for a in calls))
+        calls.clear()
+        c["max_load"] = 0  # today's behaviour: a busy machine keeps the queue waiting
+        ac.time.sleep = lambda _s: (_ for _ in ()).throw(SystemExit("slept"))
+        out, err = captured(lambda: ac.wait_idle(c, "before #1"))
+        self.assertEqual(str(err), "slept")
+        self.assertIn("waiting for CI and machine to be idle", out)
+        self.assertTrue(calls)
+
+
+class StackOrderTest(unittest.TestCase):
+    def test_requested_order_is_kept_when_bases_are_unrelated(self):
+        ordered, msg = ac.ancestry_order([
+            {"number": 2, "head": "b", "base": "main"},
+            {"number": 1, "head": "a", "base": "main"},
+        ])
+        self.assertEqual([p["number"] for p in ordered], [2, 1])
+        self.assertIsNone(msg)
+
+    def test_parent_branch_goes_first_and_is_announced(self):
+        ordered, msg = ac.ancestry_order([
+            {"number": 2, "head": "b", "base": "a"},
+            {"number": 1, "head": "a", "base": "main"},
+        ])
+        self.assertEqual([p["number"] for p in ordered], [1, 2])
+        self.assertIn("PR #2 is based on a (#1)", msg)
+        self.assertIn("processing in ancestry order: #1 #2", msg)
+        # Already in order: still say so.
+        ordered, msg = ac.ancestry_order([
+            {"number": 1, "head": "a", "base": "main"},
+            {"number": 2, "head": "b", "base": "a"},
+        ])
+        self.assertEqual([p["number"] for p in ordered], [1, 2])
+        self.assertIn("processing in ancestry order: #1 #2", msg)
+
+    def test_grandchild_is_stacked_on_the_root(self):
+        prs = [
+            {"number": 1, "head": "a", "base": "main"},
+            {"number": 2, "head": "b", "base": "a"},
+            {"number": 3, "head": "c", "base": "b"},
+        ]
+        self.assertTrue(ac.stacked_on(prs, 3, 1))
+        self.assertTrue(ac.stacked_on(prs, 2, 1))
+        self.assertFalse(ac.stacked_on(prs, 1, 2))
+        ordered, msg = ac.ancestry_order([prs[2], prs[0], prs[1]])
+        self.assertEqual([p["number"] for p in ordered], [1, 2, 3])
+        self.assertIn("PR #3 is based on b (#2)", msg)
+        self.assertIn("PR #2 is based on a (#1)", msg)
+        self.assertIn("processing in ancestry order: #1 #2 #3", msg)
+
+    def test_base_branch_cycle_is_refused(self):
+        with self.assertRaises(SystemExit) as e:
+            ac.ancestry_order([
+                {"number": 1, "head": "a", "base": "b"},
+                {"number": 2, "head": "b", "base": "a"},
+            ])
+        self.assertIn("cycle", str(e.exception))
+
+    def test_contained_tip_follows_commits_unless_stacked_or_closed(self):
+        repo = tempfile.mkdtemp()
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.email", "t@t"); git(repo, "config", "user.name", "t")
+        write(repo, "f.txt", "base\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "base")
+        git(repo, "checkout", "-qb", "feat/a")
+        write(repo, "f.txt", "a\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "a")
+        sha_a = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        git(repo, "checkout", "-qb", "feat/b")
+        write(repo, "f.txt", "b\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "b")
+        sha_b = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        git(repo, "checkout", "-qb", "feat/c")
+        write(repo, "g.txt", "c\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "c")
+        sha_c = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        a = {"number": 1, "head": "feat/a", "base": "main", "sha": sha_a, "state": "OPEN"}
+        b = {"number": 2, "head": "feat/b", "base": "main", "sha": sha_b, "state": "OPEN"}
+        c = {"number": 3, "head": "feat/c", "base": "main", "sha": sha_c, "state": "OPEN"}
+        self.assertEqual(ac.contained_tip(repo, a, [b, c], [a, b, c]), 3)
+        b_stacked = dict(b, base="feat/a")
+        self.assertIsNone(ac.contained_tip(repo, a, [b_stacked], [a, b_stacked]))
+        self.assertIsNone(ac.contained_tip(repo, a, [dict(b, state="CLOSED")], [a, b]))
+
+
+class QueueRunTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"
+        self._sh, self._sleep = ac.sh, ac.time.sleep
+        ac.sh = self.fake_sh
+        ac.time.sleep = lambda s: None
+        self.addCleanup(self.restore)
+        root = tempfile.mkdtemp()
+        self.origin, self.repo = os.path.join(root, "origin.git"), os.path.join(root, "repo")
+        self.root = root
+        self.wt = {}
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.origin], check=True)
+        os.makedirs(self.repo)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "t@t"); git(self.repo, "config", "user.name", "t")
+        write(self.repo, "f.txt", "base\n")
+        git(self.repo, "add", "-A"); git(self.repo, "commit", "-qm", "base")
+        git(self.repo, "remote", "add", "origin", self.origin)
+        git(self.repo, "push", "-q", "origin", "main")
+        Path(self.home, "config.json").write_text(json.dumps({
+            "repo": self.repo, "base": "main", "workflow": "ci.yml", "migration_dir": "",
+            "wait_for_idle_machine": False, "max_load": 1e9}))
+        self.meta, self.closes, self.merged, self.calls = {}, {}, [], []
+        self.conclusion, self.head_override = "success", None
+
+    def restore(self):
+        ac.sh, ac.time.sleep = self._sh, self._sleep
+
+    def add_branch(self, name, start):
+        path = os.path.join(self.root, "wt-" + name.replace("/", "-"))
+        git(self.repo, "worktree", "add", "-q", "-b", name, path, start)
+        self.wt[name] = path
+        return path
+
+    def sha_of(self, branch):
+        r = subprocess.run(["git", "-C", self.repo, "rev-parse", branch], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def fake_sh(self, args, cwd=None, check=True, capture=True):
+        if args[0] != "gh":
+            return self._sh(args, cwd=cwd, check=check, capture=capture)
+        self.calls.append(list(args))
+        if args[1:3] == ["pr", "view"]:
+            num = int(args[3])
+            meta = self.meta[num]
+            sha = self.head_override if (self.head_override and "-q" in args) else self.sha_of(meta["headRefName"])
+            if "-q" in args:
+                return sha
+            return json.dumps({"headRefName": meta["headRefName"], "baseRefName": meta["baseRefName"],
+                                "state": meta["state"], "isDraft": meta["isDraft"], "headRefOid": sha})
+        if args[1:3] == ["pr", "merge"]:
+            num = int(args[3])
+            self.merged.append(num)
+            self.meta[num]["state"] = "MERGED"
+            for other in self.closes.get(num, []):
+                self.meta[other]["state"] = "MERGED"
+            return ""
+        if args[1:3] == ["pr", "ready"]:
+            return ""
+        if args[1:3] == ["workflow", "run"]:
+            return ""
+        if args[1:3] == ["run", "list"]:
+            if "-q" in args:
+                q = args[args.index("-q") + 1]
+                if "length" in q:
+                    return "0"
+                return "ci-ok success"
+            created = ac.datetime.now(ac.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            title = " ".join(f"#{n} {self.sha_of(m['headRefName'])}" for n, m in sorted(self.meta.items()))
+            return json.dumps([{"databaseId": 50, "event": "workflow_dispatch", "createdAt": created,
+                                 "displayTitle": title, "status": "completed", "conclusion": self.conclusion}])
+        if args[1:3] == ["run", "view"]:
+            if "--log-failed" in args:
+                return "FAIL test_thing"
+            return "completed " + self.conclusion
+        raise AssertionError("unexpected gh call " + " ".join(args))
+
+    def queue(self, prs):
+        return captured(lambda: ac.queue_run(prs))
+
+    def state(self):
+        files = list((ac.HOME / "queue").glob("*.json"))
+        self.assertEqual(len(files), 1)
+        return json.loads(files[0].read_text())
+
+    def contained_fixture(self, closes):
+        a = self.add_branch("feat/a", "main")
+        write(a, "f.txt", "from-a\n"); git(a, "add", "-A"); git(a, "commit", "-qm", "a")
+        write(self.repo, "f.txt", "from-main\n")
+        git(self.repo, "add", "-A"); git(self.repo, "commit", "-qm", "main moves")
+        git(self.repo, "push", "-q", "origin", "main")
+        b = self.add_branch("feat/b", "feat/a")
+        git(b, "fetch", "-q", "origin", "main")
+        merged = subprocess.run(["git", "-C", b, "merge", "--no-edit", "origin/main"], capture_output=True, text=True)
+        self.assertNotEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        write(b, "f.txt", "resolved\n"); git(b, "add", "-A"); git(b, "commit", "-qm", "resolve")
+        self.meta[1] = {"headRefName": "feat/a", "baseRefName": "main", "state": "OPEN", "isDraft": False}
+        self.meta[2] = {"headRefName": "feat/b", "baseRefName": "main", "state": "OPEN", "isDraft": False}
+        self.closes = closes
+
+    def test_contained_pr_is_skipped_and_reported_merged(self):
+        self.contained_fixture({2: [1]})
+        out, err = self.queue([1, 2])
+        self.assertIsNone(err, out)
+        self.assertIn("PR #1: contained in #2; lands with it", out)
+        self.assertIn("PR #1: merged after #2", out)
+        self.assertIn("PR #2 (feat/b)", out)
+        self.assertNotIn("PR #1 (feat/a)", out)
+        self.assertNotIn("merge conflict", out)
+        self.assertIn("QUEUE DONE", out)
+        self.assertEqual(self.merged, [2])
+        self.assertEqual([c for c in self.calls if c[1:3] == ["pr", "merge"]],
+                         [["gh", "pr", "merge", "2", "--merge"]])
+        self.assertEqual(len([c for c in self.calls if c[1:3] == ["workflow", "run"]]), 1)
+        self.assertFalse(any("length" in " ".join(c) for c in self.calls))
+        q = self.state()
+        self.assertEqual(q["status"], "done")
+        self.assertEqual(q["result"], "done")
+        self.assertEqual(q["merged"], [2])
+        self.assertEqual(q["skipped"], [{"pr": 1, "reason": "contained in #2; lands with it"}])
+        self.assertEqual(q["landed"], [{"pr": 1, "state": "MERGED", "with": 2}])
+        self.assertIsNone(q["current"])
+        merge_head = subprocess.run(["git", "-C", self.wt["feat/a"], "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                                     capture_output=True)
+        self.assertNotEqual(merge_head.returncode, 0)
+
+    def test_contained_pr_is_reported_open_when_github_leaves_it(self):
+        self.contained_fixture({})
+        out, err = self.queue([1, 2])
+        self.assertIsNone(err, out)
+        self.assertIn("PR #1: OPEN after #2", out)
+        self.assertEqual(self.state()["landed"], [{"pr": 1, "state": "OPEN", "with": 2}])
+        self.assertEqual(self.merged, [2])
+
+    def test_base_branch_is_processed_in_ancestry_order(self):
+        a = self.add_branch("feat/a", "main")
+        write(a, "a.txt", "a\n"); git(a, "add", "-A"); git(a, "commit", "-qm", "a")
+        b = self.add_branch("feat/b", "feat/a")
+        write(b, "b.txt", "b\n"); git(b, "add", "-A"); git(b, "commit", "-qm", "b")
+        self.meta[1] = {"headRefName": "feat/a", "baseRefName": "main", "state": "OPEN", "isDraft": False}
+        self.meta[2] = {"headRefName": "feat/b", "baseRefName": "feat/a", "state": "OPEN", "isDraft": False}
+        out, err = self.queue([2, 1])
+        self.assertIsNone(err, out)
+        self.assertIn("PR #2 is based on feat/a (#1)", out)
+        self.assertIn("processing in ancestry order: #1 #2", out)
+        self.assertLess(out.index("PR #1 (feat/a)"), out.index("PR #2 (feat/b)"))
+        self.assertNotIn("contained in", out)
+        self.assertEqual(self.merged, [1, 2])
+        q = self.state()
+        self.assertEqual(q["prs"], [2, 1])
+        self.assertEqual(q["order"], [1, 2])
+        self.assertEqual(q["merged"], [1, 2])
+        self.assertEqual(q["status"], "done")
+
+    def test_merge_conflict_stops_and_is_recorded(self):
+        a = self.add_branch("feat/a", "main")
+        write(a, "f.txt", "from-a\n"); git(a, "add", "-A"); git(a, "commit", "-qm", "a")
+        write(self.repo, "f.txt", "from-main\n")
+        git(self.repo, "add", "-A"); git(self.repo, "commit", "-qm", "main moves")
+        git(self.repo, "push", "-q", "origin", "main")
+        self.meta[1] = {"headRefName": "feat/a", "baseRefName": "main", "state": "OPEN", "isDraft": False}
+        out, err = self.queue([1])
+        self.assertIsNotNone(err)
+        self.assertIn("merge conflict", str(err))
+        self.assertIn("f.txt", str(err))
+        q = self.state()
+        self.assertEqual(q["status"], "stopped")
+        self.assertEqual(q["step"], "merge-base")
+        self.assertIn("merge conflict", q["stop_reason"])
+        self.assertEqual(q["merged"], [])
+        self.assertEqual(self.merged, [])
+        summary, wait_err = captured(lambda: ac.wait_queue(q["id"]))
+        self.assertEqual(wait_err.code, 1)
+        self.assertIn("merge conflict", summary)
+        self.assertIn(q["id"], summary)
+
+    def test_ci_failure_stops_without_merging(self):
+        a = self.add_branch("feat/a", "main")
+        write(a, "g.txt", "g\n"); git(a, "add", "-A"); git(a, "commit", "-qm", "a")
+        self.meta[1] = {"headRefName": "feat/a", "baseRefName": "main", "state": "OPEN", "isDraft": False}
+        self.conclusion = "failure"
+        out, err = self.queue([1])
+        self.assertIsNotNone(err)
+        self.assertEqual(err.code, 1)
+        self.assertIn("CI failure", out)
+        self.assertIn("not merged", out)
+        self.assertIn("FAIL test_thing", out)
+        self.assertEqual(self.merged, [])
+        q = self.state()
+        self.assertEqual(q["status"], "stopped")
+        self.assertEqual(q["step"], "ci")
+        self.assertIn("CI failure", q["result"])
+
+    def test_moved_head_is_not_merged(self):
+        a = self.add_branch("feat/a", "main")
+        write(a, "g.txt", "g\n"); git(a, "add", "-A"); git(a, "commit", "-qm", "a")
+        self.meta[1] = {"headRefName": "feat/a", "baseRefName": "main", "state": "OPEN", "isDraft": False}
+        self.head_override = "deadbeef" * 5
+        _out, err = self.queue([1])
+        self.assertIsNotNone(err)
+        self.assertIn("head moved", str(err))
+        self.assertEqual(self.merged, [])
+        self.assertEqual(self.state()["status"], "stopped")
+
+
+class QueueStateTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"
+        self._sleep = ac.time.sleep
+        self.addCleanup(lambda: setattr(ac.time, "sleep", self._sleep))
+
+    def write(self, state):
+        ac.save_queue(state)
+
+    def test_status_lists_each_queue(self):
+        self.assertIn("no queues", captured(ac.queue_status)[0])
+        self.write({"id": "qa", "prs": [3, 4], "order": [3, 4], "status": "running", "current": 4,
+                    "step": "ci", "result": "CI for #4", "merged": [3], "skipped": [], "landed": [],
+                    "stop_reason": None, "pid": os.getpid(), "started": "2026-11-27T00:00:00Z",
+                    "ended": None, "log": None})
+        self.write({"id": "qb", "prs": [9], "order": [9], "status": "stopped", "current": 9,
+                    "step": "merge-base", "result": "merge conflict with main", "merged": [],
+                    "skipped": [{"pr": 8, "reason": "contained in #9; lands with it"}], "landed": [],
+                    "stop_reason": "merge conflict with main\nf.txt", "pid": os.getpid(),
+                    "started": "2026-11-27T01:00:00Z", "ended": "2026-11-27T01:05:00Z", "log": "/tmp/qb.log"})
+        out, err = captured(ac.queue_status)
+        self.assertIsNone(err)
+        self.assertIn("qa", out); self.assertIn("running", out); self.assertIn("#4", out); self.assertIn("ci", out)
+        self.assertIn("qb", out); self.assertIn("stopped", out)
+        self.assertIn("skipped #8: contained in #9; lands with it", out)
+        self.assertIn("stopped: merge conflict with main", out)
+        self.assertIn("f.txt", out)
+        self.assertIn("log /tmp/qb.log", out)
+
+    def test_wait_prints_the_summary_and_exits_nonzero_when_stopped(self):
+        self.write({"id": "qd", "prs": [4], "order": [4], "status": "done", "current": None, "step": "done",
+                    "result": "done", "merged": [4], "skipped": [{"pr": 3, "reason": "contained in #4; lands with it"}],
+                    "landed": [{"pr": 3, "state": "MERGED", "with": 4}], "stop_reason": None, "pid": None,
+                    "started": "2026-11-27T00:00:00Z", "ended": "2026-11-27T00:10:00Z", "log": None})
+        out, err = captured(lambda: ac.wait_queue("qd"))
+        self.assertIsNone(err)
+        self.assertIn("queue qd: done", out)
+        self.assertIn("merged #4", out)
+        self.assertIn("skipped #3: contained in #4; lands with it", out)
+        self.assertIn("PR #3: merged after #4", out)
+        self.assertIn("QUEUE DONE", out)
+        self.write({"id": "qs", "prs": [1], "order": [1], "status": "stopped", "current": 1, "step": "ci",
+                    "result": "CI red", "merged": [], "skipped": [], "landed": [], "stop_reason": "CI red",
+                    "pid": os.getpid(), "started": "2026-11-27T02:00:00Z", "ended": "2026-11-27T02:01:00Z", "log": None})
+        out, err = captured(lambda: ac.wait_queue("qs"))
+        self.assertEqual(err.code, 1)
+        self.assertIn("CI red", out)
+        out, err = captured(lambda: ac.wait_queue("missing"))
+        self.assertIn("no queue missing", str(err))
+
+    def test_a_dead_process_is_reported_stopped(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"]); p.wait()
+        self.assertFalse(ac.alive(p.pid))
+        self.write({"id": "dead", "prs": [1], "order": [1], "status": "running", "current": 1, "step": "ci",
+                    "result": "CI for #1", "merged": [], "skipped": [], "landed": [], "stop_reason": None,
+                    "pid": p.pid, "started": "2026-11-27T03:00:00Z", "ended": None, "log": None})
+        out, err = captured(lambda: ac.wait_queue("dead"))
+        self.assertEqual(err.code, 1)
+        self.assertIn("process exited", out)
+        self.assertEqual(ac.load_queue("dead")["status"], "stopped")
+
+    def test_wait_blocks_until_the_running_queue_finishes(self):
+        self.write({"id": "live", "prs": [9], "order": [9], "status": "running", "current": 9, "step": "ci",
+                    "result": "CI for #9", "merged": [], "skipped": [], "landed": [], "stop_reason": None,
+                    "pid": os.getpid(), "started": "2026-11-27T04:00:00Z", "ended": None, "log": None})
+        def finish(_s):
+            st = ac.load_queue("live")
+            st.update(status="done", step="done", result="done", current=None, merged=[9], ended=ac.now())
+            ac.save_queue(st)
+        ac.time.sleep = finish
+        out, err = captured(lambda: ac.wait_queue(None))
+        self.assertIsNone(err)
+        self.assertIn("merged #9", out)
+        self.assertIn("QUEUE DONE", out)
+
+    def test_two_running_queues_need_an_id(self):
+        for qid in ("one", "two"):
+            self.write({"id": qid, "prs": [1], "order": [1], "status": "running", "current": 1, "step": "ci",
+                        "result": "CI", "merged": [], "skipped": [], "landed": [], "stop_reason": None,
+                        "pid": os.getpid(), "started": "2026-11-27T05:00:0" + ("1" if qid == "one" else "2") + "Z",
+                        "ended": None, "log": None})
+        _out, err = captured(lambda: ac.wait_queue(None))
+        self.assertIn("more than one", str(err))
+
+    def test_cli_status_wait_and_usage(self):
+        qdir = Path(self.home, "queue"); qdir.mkdir()
+        (qdir / "qdone.json").write_text(json.dumps({
+            "id": "qdone", "prs": [4], "order": [4], "status": "done", "current": None, "step": "done",
+            "result": "done", "merged": [4], "skipped": [], "landed": [], "stop_reason": None, "pid": None,
+            "started": "2026-11-27T00:00:00Z", "ended": "2026-11-27T00:10:00Z", "log": None}))
+        env = dict(os.environ, AIRBOSS_HOME=self.home)
+        cmd = [sys.executable, str(HERE / "airboss")]
+        status = subprocess.run(cmd + ["queue", "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("qdone", status.stdout); self.assertIn("done", status.stdout); self.assertIn("#4", status.stdout)
+        waited = subprocess.run(cmd + ["wait", "queue", "qdone"], env=env, capture_output=True, text=True)
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertIn("QUEUE DONE", waited.stdout); self.assertIn("merged #4", waited.stdout)
+        missing = subprocess.run(cmd + ["wait", "queue", "nope"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("no queue nope", missing.stderr)
+        usage = subprocess.run(cmd + ["queue"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(usage.returncode, 0)
+        self.assertIn("usage", usage.stderr)
+
+
+class QueueDetachTest(unittest.TestCase):
+    def test_detach_is_a_new_session_and_the_next_queue_waits(self):
+        home = tempfile.mkdtemp()
+        repo = tempfile.mkdtemp()
+        Path(home, "config.json").write_text(json.dumps({
+            "repo": repo, "base": "main", "workflow": "ci.yml", "wait_for_idle_machine": False}))
+        bindir = tempfile.mkdtemp()
+        gh_log = os.path.join(home, "gh.log")
+        Path(bindir, "gh").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys, time\n"
+            "path = os.environ['GH_LOG']\n"
+            "prev = len([ln for ln in open(path) if ln.strip()]) if os.path.exists(path) else 0\n"
+            "open(path, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if prev == 0:\n"
+            "    time.sleep(4)\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == 'pr' and sys.argv[2] == 'view':\n"
+            "    sys.stdout.write('{\"headRefName\":\"feat/x\",\"baseRefName\":\"main\",\"state\":\"CLOSED\","
+            "\"isDraft\":false,\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\\n')\n")
+        os.chmod(os.path.join(bindir, "gh"), 0o755)
+        env = dict(os.environ, AIRBOSS_HOME=home, GH_LOG=gh_log, PATH=bindir + os.pathsep + os.environ["PATH"])
+        cmd = [sys.executable, str(HERE / "airboss")]
+        started = subprocess.run(cmd + ["queue", "--detach", "1"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertIn(": detached, log ", started.stdout)
+        qid = started.stdout.split()[1].rstrip(":")
+        log = started.stdout.strip().split()[-1]
+        self.assertTrue(log.endswith(qid + ".log"), started.stdout)
+        pid = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            st = json.loads(Path(home, "queue", qid + ".json").read_text())
+            if st.get("pid") and ac.alive(st["pid"]):
+                pid = st["pid"]
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(pid, "detached queue did not record a live pid")
+        self.addCleanup(lambda: os.kill(pid, 15) if ac.alive(pid) else None)
+        self.assertEqual(os.getsid(pid), pid)
+        self.assertTrue(os.readlink(f"/proc/{pid}/fd/0").endswith("null"))
+        deadline = time.time() + 10
+        while time.time() < deadline and not (os.path.exists(gh_log) and Path(gh_log).read_text().strip()):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(gh_log) and Path(gh_log).read_text().strip())
+        second = subprocess.run(cmd + ["queue", "2"], env=env, capture_output=True, text=True, timeout=20)
+        self.assertIn("another queue is running", second.stdout)
+        self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+        st = json.loads(Path(home, "queue", qid + ".json").read_text())
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(st["prs"], [1])
+        text = Path(log).read_text()
+        self.assertIn("CLOSED, skipping", text)
+        self.assertIn("QUEUE DONE", text)
+        status = subprocess.run(cmd + ["queue", "status"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn(qid, status.stdout)
+        self.assertIn("done", status.stdout)
 
 
 if __name__ == "__main__":

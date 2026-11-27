@@ -8,8 +8,10 @@ Commands:
   adopt  NAME --agent A --pid P --log FILE [--dir DIR] [--branch B]   (track a run started elsewhere)
   status [--all|--active]                                            (running runs and the last 24 h; --all = history)
   verdict NAME FIX|REDO|APPROVE [--note TEXT]                         (record the reviewer's verdict on a run)
-  wait   NAME [--stall-minutes 30]                                    (block until it ends; print its result)
-  queue  PR [PR...]                                                   (update from base, renumber, CI, merge; stop on failure)
+  wait   NAME [--stall-minutes 30]                                    (block until a run ends; print its result)
+  wait   queue [ID]                                                   (block until a queue ends; non-zero if it stopped)
+  queue  [--detach] PR [PR...]                                        (update from base, renumber, CI, merge; stop on failure)
+  queue  status                                                       (every queue: running, done or stopped)
   deploy [status] [--force] [--wait]                                  (batched deploys: what merged since the last one; trigger one)
   usage  [--days 7]                                                   (Codex limits per account, tokens per agent)
   disk                                                                (disk, leftover containers and volumes)
@@ -37,7 +39,8 @@ DEFAULTS = {
     "dispatch_inputs": {"pr_number": "{pr}", "head_sha": "{sha}"},
     "migration_dir": "",                           # e.g. backend/src/main/resources/db/migration ('' = no renumbering)
     "migration_test_dir": "",                      # where target("N") pins live
-    "max_load": 8.0,                               # wait for the machine to calm down before dispatching CI
+    "max_load": 8.0,                               # with wait_for_idle_machine, stay under this 1-minute load
+    "wait_for_idle_machine": False,                # on when CI runs on self-hosted runners on this machine
     "max_running": 2,                              # delegates at once (launch --force overrides)
     "agents": {
         "codex": {"cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}",
@@ -366,6 +369,8 @@ def cmd_verdict(a):
 
 
 def cmd_wait(a):
+    if a.name == "queue":
+        return wait_queue(getattr(a, "qid", None))
     run = load(a.name)
     while True:
         run = refresh(load(a.name))
@@ -456,6 +461,9 @@ def ci_idle(c):
 
 
 def wait_idle(c, label):
+    # Off unless CI runs on this machine. Hosted runners ignore local load, so the wait only delays the queue.
+    if not c.get("wait_for_idle_machine"):
+        return
     shown = False
     while not ci_idle(c):
         if not shown:
@@ -496,59 +504,426 @@ def failed_summary(c, rid):
     return "\n".join(l[:300] for l in keep[:12])
 
 
-def cmd_queue(a):
-    # One queue at a time: two queues renumber migrations against the same dev and race for runners.
-    HOME.mkdir(parents=True, exist_ok=True)
-    lock = open(HOME / "queue.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("another queue is running; waiting for it to finish", flush=True)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+QUEUE_POLL = 5  # seconds between state reads while waiting on a queue
+
+
+def queue_dir():
+    return HOME / "queue"
+
+
+def queue_path(qid):
+    return queue_dir() / f"{qid}.json"
+
+
+def new_qid():
+    base = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    qid, n = base, 2
+    while queue_path(qid).exists():
+        qid = f"{base}-{n}"
+        n += 1
+    return qid
+
+
+def new_queue(prs, qid=None):
+    prs = [int(p) for p in prs]
+    return {"id": qid or new_qid(), "prs": prs, "order": list(prs), "status": "running", "current": None,
+            "step": "starting", "result": "starting", "merged": [], "skipped": [], "landed": [],
+            "stop_reason": None, "pid": None, "started": now(), "ended": None, "log": None}
+
+
+def load_queue(qid):
+    p = queue_path(qid)
+    if not p.exists():
+        raise SystemExit(f"no queue {qid}")
+    return json.loads(p.read_text())
+
+
+def save_queue(state):
+    d = queue_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / f".{state['id']}.tmp"
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(d / f"{state['id']}.json")
+
+
+def list_queues():
+    d = queue_dir()
+    if not d.exists():
+        return []
+    out = []
+    for p in d.glob("*.json"):
+        try:
+            out.append(json.loads(p.read_text()))
+        except (OSError, json.JSONDecodeError):
+            continue
+    return sorted(out, key=lambda q: q.get("started") or "")
+
+
+def mark(state, step, result, current=None):
+    state["step"] = step
+    state["result"] = result
+    if current is not None:
+        state["current"] = current
+    save_queue(state)
+
+
+def write_stop(state, step, message):
+    state["status"] = "stopped"
+    state["step"] = step
+    state["stop_reason"] = message
+    state["result"] = message
+    state["ended"] = now()
+    save_queue(state)
+
+
+def stop_queue(state, step, message, stdout=False):
+    write_stop(state, step, message)
+    if stdout:
+        print(message, flush=True)
+        raise SystemExit(1)
+    raise SystemExit(message)
+
+
+def refresh_queue(state):
+    if state.get("status") == "running" and state.get("pid") and not alive(state["pid"]):
+        write_stop(state, state.get("step") or "starting", state.get("stop_reason") or "process exited")
+    return state
+
+
+def pr_meta(repo, number):
+    raw = json.loads(sh(["gh", "pr", "view", str(number), "--json",
+                         "headRefName,baseRefName,state,isDraft,headRefOid"], cwd=repo))
+    return {"number": int(number), "head": raw["headRefName"], "base": raw["baseRefName"],
+            "state": raw["state"], "draft": raw["isDraft"], "sha": raw["headRefOid"]}
+
+
+def ancestry_order(prs):
+    """Parent first when another queued PR is based on its branch. Otherwise keep the requested order."""
+    numbers = [p["number"] for p in prs]
+    preds = {n: [] for n in numbers}
+    notes = []
+    for p in prs:
+        for o in prs:
+            if o["number"] != p["number"] and o["head"] == p["base"]:
+                preds[p["number"]].append(o["number"])
+                notes.append(f"PR #{p['number']} is based on {p['base']} (#{o['number']})")
+    remaining, ordered = list(numbers), []
+    while remaining:
+        ready = [n for n in remaining if all(x in ordered for x in preds[n])]
+        if not ready:
+            raise SystemExit("queued PRs have a base-branch cycle: " + " ".join(f"#{n}" for n in remaining))
+        ordered.append(ready[0])
+        remaining.remove(ready[0])
+    by_num = {p["number"]: p for p in prs}
+    msg = None
+    if notes:
+        msg = "; ".join(notes) + "; processing in ancestry order: " + " ".join(f"#{n}" for n in ordered)
+    return [by_num[n] for n in ordered], msg
+
+
+def stacked_on(prs, later_num, earlier_num):
+    """True when later_num's base branch chain, within this queue, reaches earlier_num."""
+    seen = set()
+    cur = next((p for p in prs if p["number"] == later_num), None)
+    while cur and cur["number"] not in seen:
+        seen.add(cur["number"])
+        parent = next((p for p in prs if p["head"] == cur["base"] and p["number"] != cur["number"]), None)
+        if not parent:
+            return False
+        if parent["number"] == earlier_num:
+            return True
+        cur = parent
+    return False
+
+
+def have_commit(repo, sha):
+    if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        return False
+    return subprocess.run(["git", "-C", repo, "cat-file", "-e", sha + "^{commit}"], capture_output=True).returncode == 0
+
+
+def commit_is_ancestor(repo, a_sha, a_branch, b_sha, b_branch):
+    for sha, branch in ((a_sha, a_branch), (b_sha, b_branch)):
+        if sha and not have_commit(repo, sha):
+            sh(["git", "-C", repo, "fetch", "-q", "origin", branch], check=False)
+    if not have_commit(repo, a_sha) or not have_commit(repo, b_sha):
+        return False
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a_sha, b_sha], capture_output=True).returncode == 0
+
+
+def contained_tip(repo, info, later, ordered):
+    """Latest later PR whose head already contains this PR, and which is not stacked on its branch."""
+    tip = None
+    for other in later:
+        if other["state"] != "OPEN":
+            continue
+        if stacked_on(ordered, other["number"], info["number"]):
+            continue
+        if commit_is_ancestor(repo, info["sha"], info["head"], other["sha"], other["head"]):
+            tip = other["number"]
+    return tip
+
+
+def report_landed(repo, merged_pr, waiting, state):
+    changed = False
+    for item in waiting:
+        if item.get("lands_with") != merged_pr or item.get("reported"):
+            continue
+        info = pr_meta(repo, item["pr"])
+        word = "merged" if info["state"] == "MERGED" else info["state"]
+        print(f"  PR #{item['pr']}: {word} after #{merged_pr}", flush=True)
+        state.setdefault("landed", []).append({"pr": item["pr"], "state": info["state"], "with": merged_pr})
+        item["reported"] = True
+        changed = True
+    if changed:
+        save_queue(state)
+
+
+def land_one(c, repo, info, state):
+    pr, branch = info["number"], info["head"]
+    wt = worktree_for(repo, branch) or stop_queue(state, "worktree", f"PR #{pr}: no local worktree for {branch}")
+    if sh(["git", "-C", wt, "status", "--porcelain"]):
+        stop_queue(state, "worktree", f"PR #{pr}: worktree {wt} has uncommitted changes; stopping")
+    print(f"PR #{pr} ({branch})", flush=True)
+    mark(state, "merge-base", f"merging {c['base']} into #{pr}", current=pr)
+    sh(["git", "-C", wt, "fetch", "-q", "origin", c["base"]])
+    r = subprocess.run(["git", "-C", wt, "merge", "--no-edit", "-q", f"origin/{c['base']}"], text=True, capture_output=True)
+    if r.returncode != 0:
+        conflicts = sh(["git", "-C", wt, "diff", "--name-only", "--diff-filter=U"], check=False)
+        stop_queue(state, "merge-base", f"PR #{pr}: merge conflict with {c['base']}; resolve in {wt} and rerun:\n{conflicts}")
+    if c["migration_dir"]:
+        mark(state, "renumber", f"renumbering #{pr}", current=pr)
+        mapping, base_max = renumber(wt, f"origin/{c['base']}", c["migration_dir"], c["migration_test_dir"])
+        if mapping:
+            sh(["git", "-C", wt, "commit", "-qm", f"chore(db): renumber migrations after {c['base']}'s V{base_max}\n\n"
+                + "\n".join(f"V{o} -> V{n}" for o, n in mapping.items())])
+            print(f"  renumbered {', '.join(f'V{o}->V{n}' for o, n in mapping.items())}")
+    mark(state, "push", f"pushing #{pr}", current=pr)
+    sh(["git", "-C", wt, "push", "-q", "origin", branch])
+    if info["draft"]:
+        sh(["gh", "pr", "ready", str(pr)], cwd=repo, check=False)
+    sha = sh(["git", "-C", wt, "rev-parse", "HEAD"])
+    mark(state, "ci", f"CI for #{pr}", current=pr)
+    wait_idle(c, f"before #{pr}")
+    rid = dispatch(c, pr, sha)
+    print(f"  CI run {rid}", flush=True)
+    state["result"] = f"CI run {rid} for #{pr}"
+    save_queue(state)
+    result = wait_run(c, rid)
+    if result != "success":
+        stop_queue(state, "ci", f"PR #{pr}: CI {result}; not merged. Queue stopped.\n{failed_summary(c, rid)}", stdout=True)
+    if sh(["gh", "pr", "view", str(pr), "--json", "headRefOid", "-q", ".headRefOid"], cwd=repo) != sha:
+        stop_queue(state, "ci", f"PR #{pr}: head moved during CI; not merged. Queue stopped.")
+    mark(state, "merge", f"merging #{pr}", current=pr)
+    sh(["gh", "pr", "merge", str(pr), "--merge"], cwd=repo)
+    print("  merged", flush=True)
+    state["merged"].append(pr)
+    state["result"] = f"merged #{pr}"
+    save_queue(state)
+    mark(state, "post-merge", f"{c['base']} after #{pr}", current=pr)
+    time.sleep(60)
+    wait_idle(c, f"{c['base']} after #{pr}")
+    last = sh(["gh", "run", "list", "--workflow", c["workflow"], "-L", "1", "--json", "displayTitle,conclusion",
+               "-q", '.[0].displayTitle+" "+.[0].conclusion'], cwd=repo)
+    print(f"  {c['base']} after #{pr}: {last}", flush=True)
+
+
+def queue_body(state, prs):
     c = cfg()
     repo = c["repo"]
-    for pr in a.prs:
-        info = json.loads(sh(["gh", "pr", "view", str(pr), "--json", "headRefName,state,isDraft"], cwd=repo))
+    metas = [pr_meta(repo, n) for n in prs]
+    ordered, note = ancestry_order(metas)
+    if note:
+        print(note, flush=True)
+    state["order"] = [m["number"] for m in ordered]
+    mark(state, "starting", note or "starting")
+    branches = []
+    for m in ordered:
+        branches.extend([m["head"], m["base"]])
+    for branch in dict.fromkeys(branches):
+        sh(["git", "-C", repo, "fetch", "-q", "origin", branch], check=False)
+    waiting = []
+    for i, _meta in enumerate(ordered):
+        pr = ordered[i]["number"]
+        mark(state, "check", f"checking #{pr}", current=pr)
+        info = pr_meta(repo, pr)
         if info["state"] != "OPEN":
-            print(f"PR #{pr}: {info['state']}, skipping")
+            print(f"PR #{pr}: {info['state']}, skipping", flush=True)
+            report_landed(repo, pr, waiting, state)
             continue
-        branch = info["headRefName"]
-        wt = worktree_for(repo, branch) or sys.exit(f"PR #{pr}: no local worktree for {branch}")
-        if sh(["git", "-C", wt, "status", "--porcelain"]):
-            sys.exit(f"PR #{pr}: worktree {wt} has uncommitted changes; stopping")
-        print(f"PR #{pr} ({branch})", flush=True)
-        sh(["git", "-C", wt, "fetch", "-q", "origin", c["base"]])
-        r = subprocess.run(["git", "-C", wt, "merge", "--no-edit", "-q", f"origin/{c['base']}"], text=True, capture_output=True)
-        if r.returncode != 0:
-            conflicts = sh(["git", "-C", wt, "diff", "--name-only", "--diff-filter=U"], check=False)
-            sys.exit(f"PR #{pr}: merge conflict with {c['base']}; resolve in {wt} and rerun:\n{conflicts}")
-        if c["migration_dir"]:
-            mapping, base_max = renumber(wt, f"origin/{c['base']}", c["migration_dir"], c["migration_test_dir"])
-            if mapping:
-                sh(["git", "-C", wt, "commit", "-qm", f"chore(db): renumber migrations after {c['base']}'s V{base_max}\n\n"
-                    + "\n".join(f"V{o} -> V{n}" for o, n in mapping.items())])
-                print(f"  renumbered {', '.join(f'V{o}->V{n}' for o, n in mapping.items())}")
-        sh(["git", "-C", wt, "push", "-q", "origin", branch])
-        if info["isDraft"]:
-            sh(["gh", "pr", "ready", str(pr)], cwd=repo, check=False)
-        sha = sh(["git", "-C", wt, "rev-parse", "HEAD"])
-        wait_idle(c, f"before #{pr}")
-        rid = dispatch(c, pr, sha)
-        print(f"  CI run {rid}", flush=True)
-        result = wait_run(c, rid)
-        if result != "success":
-            print(f"PR #{pr}: CI {result}; not merged. Queue stopped.\n{failed_summary(c, rid)}")
-            sys.exit(1)
-        if sh(["gh", "pr", "view", str(pr), "--json", "headRefOid", "-q", ".headRefOid"], cwd=repo) != sha:
-            sys.exit(f"PR #{pr}: head moved during CI; not merged. Queue stopped.")
-        sh(["gh", "pr", "merge", str(pr), "--merge"], cwd=repo)
-        print(f"  merged", flush=True)
-        time.sleep(60)
-        wait_idle(c, f"{c['base']} after #{pr}")
-        last = sh(["gh", "run", "list", "--workflow", c["workflow"], "-L", "1", "--json", "displayTitle,conclusion",
-                   "-q", '.[0].displayTitle+" "+.[0].conclusion'], cwd=repo)
-        print(f"  {c['base']} after #{pr}: {last}", flush=True)
-    print("QUEUE DONE")
+        later = [pr_meta(repo, m["number"]) for m in ordered[i + 1:]]
+        tip = contained_tip(repo, info, later, ordered)
+        if tip:
+            reason = f"contained in #{tip}; lands with it"
+            print(f"PR #{pr}: {reason}", flush=True)
+            state.setdefault("skipped", []).append({"pr": pr, "reason": reason})
+            waiting.append({"pr": pr, "lands_with": tip})
+            mark(state, "skip", f"#{pr} {reason}", current=pr)
+            continue
+        land_one(c, repo, info, state)
+        report_landed(repo, pr, waiting, state)
+    state["status"] = "done"
+    state["current"] = None
+    state["step"] = "done"
+    state["result"] = "done"
+    state["ended"] = now()
+    save_queue(state)
+    print("QUEUE DONE", flush=True)
+
+
+def queue_run(prs, qid=None):
+    # Hangup kills a queue whose caller was a shell with a time limit. Ignore it; interrupt still stops a foreground one.
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    lock = None
+    state = {}
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        if qid:
+            state = load_queue(qid)
+        else:
+            state = new_queue(prs)
+            save_queue(state)
+        state["pid"] = os.getpid()
+        state["status"] = "running"
+        mark(state, "waiting-lock", "waiting for the queue lock")
+        # One queue at a time: two queues renumber migrations against the same base and race for runners.
+        lock = open(HOME / "queue.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another queue is running; waiting for it to finish", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        print(f"queue {state['id']}", flush=True)
+        queue_body(state, prs)
+    except SystemExit as e:
+        if state.get("id") and state.get("status") == "running":
+            msg = e.code if isinstance(e.code, str) else "queue failed"
+            write_stop(state, state.get("step") or "starting", msg)
+        raise
+    except Exception as e:
+        if state.get("id") and state.get("status") == "running":
+            write_stop(state, state.get("step") or "starting", str(e) or e.__class__.__name__)
+        raise
+    finally:
+        if lock is not None:
+            lock.close()
+        signal.signal(signal.SIGHUP, previous)
+
+
+def queue_detach(prs):
+    HOME.mkdir(parents=True, exist_ok=True)
+    state = new_queue(prs)
+    log = queue_dir() / f"{state['id']}.log"
+    state["log"] = str(log)
+    save_queue(state)
+    logf = open(log, "a", buffering=1)
+    try:
+        subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "queue", "--id", state["id"], *map(str, prs)],
+                         stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        write_stop(state, "starting", f"could not start: {e}")
+        raise SystemExit(f"could not start queue {state['id']}: {e}")
+    finally:
+        logf.close()
+    print(f"queue {state['id']}: detached, log {log}")
+
+
+def queue_rows(q):
+    cur = f"#{q['current']}" if q.get("current") else "-"
+    merged = " ".join(f"#{n}" for n in q.get("merged") or []) or "-"
+    return [q.get("id", "?"), q.get("status", "?"), cur, q.get("step") or "-", merged]
+
+
+def queue_status():
+    qs = [refresh_queue(q) for q in list_queues()]
+    if not qs:
+        print("no queues")
+        return
+    header = ["ID", "STATUS", "CURRENT", "STEP", "MERGED"]
+    rows = [queue_rows(q) for q in qs]
+    widths = [max(len(str(x[i])) for x in rows + [header]) for i in range(5)]
+    for row in [header] + rows:
+        print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+    for q in qs:
+        if q.get("order") and q.get("order") != q.get("prs"):
+            print(f"  {q['id']} order " + " ".join(f"#{n}" for n in q["order"]))
+        for s in q.get("skipped") or []:
+            print(f"  {q['id']} skipped #{s['pr']}: {s['reason']}")
+        for item in q.get("landed") or []:
+            word = "merged" if item.get("state") == "MERGED" else item.get("state")
+            print(f"  {q['id']} PR #{item['pr']}: {word} after #{item['with']}")
+        if q.get("stop_reason"):
+            lines = q["stop_reason"].splitlines() or [""]
+            print(f"  {q['id']} stopped: {lines[0]}")
+            for line in lines[1:]:
+                print(f"  {line}")
+        if q.get("log"):
+            print(f"  {q['id']} log {q['log']}")
+
+
+def resolve_queue(qid):
+    qs = [refresh_queue(q) for q in list_queues()]
+    if qid:
+        for q in qs:
+            if q.get("id") == qid:
+                return q
+        raise SystemExit(f"no queue {qid}")
+    running = [q for q in qs if q.get("status") == "running"]
+    if len(running) == 1:
+        return running[0]
+    if len(running) > 1:
+        raise SystemExit("more than one queue is running; pass an id")
+    if not qs:
+        raise SystemExit("no queues")
+    return qs[-1]
+
+
+def print_queue_summary(q):
+    print(f"queue {q['id']}: {q.get('status')}")
+    if q.get("order") and q.get("order") != q.get("prs"):
+        print("order " + " ".join(f"#{n}" for n in q["order"]))
+    merged = q.get("merged") or []
+    if merged:
+        print("merged " + " ".join(f"#{n}" for n in merged))
+    for s in q.get("skipped") or []:
+        print(f"skipped #{s['pr']}: {s['reason']}")
+    for item in q.get("landed") or []:
+        word = "merged" if item.get("state") == "MERGED" else item.get("state")
+        print(f"PR #{item['pr']}: {word} after #{item['with']}")
+    if q.get("stop_reason"):
+        print(q["stop_reason"])
+    if q.get("log"):
+        print(f"log {q['log']}")
+    if q.get("status") == "done":
+        print("QUEUE DONE")
+
+
+def wait_queue(qid):
+    state = resolve_queue(qid)
+    while state.get("status") == "running":
+        time.sleep(QUEUE_POLL)
+        state = refresh_queue(load_queue(state["id"]))
+    print_queue_summary(state)
+    if state.get("status") != "done":
+        sys.exit(1)
+
+
+def parse_prs(items):
+    if not items:
+        raise SystemExit("usage: airboss queue [--detach] PR [PR...] | airboss queue status")
+    try:
+        return [int(x) for x in items]
+    except ValueError:
+        raise SystemExit("usage: airboss queue [--detach] PR [PR...] | airboss queue status")
+
+
+def cmd_queue(a):
+    if list(a.prs) == ["status"]:
+        return queue_status()
+    prs = parse_prs(a.prs)
+    if getattr(a, "detach", False):
+        return queue_detach(prs)
+    queue_run(prs, getattr(a, "id", None))
 
 
 # ---------------------------------------------------------------- deploy
@@ -837,8 +1212,13 @@ def main():
     dp.add_argument("--force", action="store_true", help="deploy even if nothing merged since the last deploy")
     dp.add_argument("--wait", action="store_true", help="block until the deploy finishes and print its jobs")
     dp.set_defaults(fn=cmd_deploy)
-    w = s.add_parser("wait"); w.add_argument("name"); w.add_argument("--stall-minutes", type=int, default=30); w.set_defaults(fn=cmd_wait)
-    q = s.add_parser("queue"); q.add_argument("prs", nargs="+", type=int); q.set_defaults(fn=cmd_queue)
+    w = s.add_parser("wait"); w.add_argument("name"); w.add_argument("qid", nargs="?")
+    w.add_argument("--stall-minutes", type=int, default=30); w.set_defaults(fn=cmd_wait)
+    q = s.add_parser("queue")
+    q.add_argument("--detach", action="store_true", help="start the queue in a new session and return immediately")
+    q.add_argument("--id", help=argparse.SUPPRESS)
+    q.add_argument("prs", nargs="*")
+    q.set_defaults(fn=cmd_queue)
     k = s.add_parser("disk"); k.set_defaults(fn=cmd_disk)
     u = s.add_parser("usage"); u.add_argument("--days", type=int, default=7); u.set_defaults(fn=cmd_usage)
     a = p.parse_args()
