@@ -251,6 +251,160 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(ac.run_tokens(self.log(res + "\n")), 100)
 
 
+CLAUDE_EVENT = {"type": "rate_limit_event", "rate_limit_info": {
+    "status": "allowed", "resetsAt": 0, "rateLimitType": "five_hour", "overageStatus": "rejected",
+    "unifiedWindows": {"five_hour": {"utilization": 0.45, "resetsAt": 0, "status": "allowed"},
+                       "seven_day": {"utilization": 0.37, "resetsAt": 0, "status": "allowed"}}}}
+
+
+class LimitFiguresTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"; ac.RUNS.mkdir()
+        self.future = int(time.time()) + 3600
+        self.claude_home = tempfile.mkdtemp()
+        self.c = {"usage_warn": 80, "usage_block": 95, "agents": {
+            "claude": {"env": {"CLAUDE_CONFIG_DIR": "{home}"}, "defaults": {"home": self.claude_home}},
+            "cursor": {"env": {}}}}
+
+    def event(self, five, week, status="allowed", reset=None):
+        e = json.loads(json.dumps(CLAUDE_EVENT)); i = e["rate_limit_info"]; reset = reset or self.future
+        i["status"] = status
+        i["unifiedWindows"]["five_hour"].update(utilization=five, resetsAt=reset)
+        i["unifiedWindows"]["seven_day"].update(utilization=week, resetsAt=reset)
+        return json.dumps(e)
+
+    def add_run(self, name, lines, home=None, agent="claude"):
+        log = ac.RUNS / f"{name}.log"; log.write_text("\n".join(lines) + "\n")
+        r = {"name": name, "agent": agent, "log": str(log), "started": ac.now(), "status": "exited"}
+        if home:
+            r["home"] = home
+        ac.save(r)
+
+    def test_claude_event_is_parsed_to_percent_and_reset(self):
+        self.add_run("r1", ["not json", self.event(0.1, 0.2), '{"type":"result"}', self.event(0.45, 0.37)])
+        rows = ac.account_rows(self.c, "claude", None, ac.run_records())
+        self.assertEqual([(r["window"], round(r["pct"]), r["resets"], r["source"]) for r in rows],
+                         [("5h", 45, self.future, "run log"), ("weekly", 37, self.future, "run log")])
+
+    def test_claude_status_only_event_keeps_status(self):
+        e = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": self.future,
+                                                              "rateLimitType": "five_hour"}}
+        self.add_run("r1", [json.dumps(e)])
+        rows = ac.account_rows(self.c, "claude", None, ac.run_records())
+        self.assertEqual((rows[0]["window"], rows[0]["pct"], rows[0]["status"]), ("5h", None, "rejected"))
+        self.assertIn("5h limit reached", ac.usage_guard(self.c, "claude")[0])
+
+    def test_claude_accounts_are_separate_by_home(self):
+        other = tempfile.mkdtemp()
+        self.add_run("r1", [self.event(0.2, 0.2)])
+        self.add_run("r2", [self.event(0.9, 0.5)], home=other)
+        self.assertIsNone(ac.usage_guard(self.c, "claude")[1])
+        self.assertIn("5h 90%", ac.usage_guard(self.c, "claude", other)[1])
+        labels = {r["label"] for r in ac.limit_rows(self.c)}
+        self.assertEqual(len(labels), 2)
+
+    def test_claude_without_events_says_so(self):
+        self.add_run("r1", ["nothing"])
+        rows = ac.account_rows(self.c, "claude", None, ac.run_records())
+        self.assertEqual((rows[0]["pct"], rows[0]["source"]), (None, "no data yet"))
+        self.assertEqual(ac.usage_guard(self.c, "claude"), (None, None))
+
+    def set(self, agent, pct, window="weekly", resets=None, note=None):
+        ac.cmd_usage_set(type("A", (), dict(agent=agent, percent=pct, window=window, resets=resets, note=note)))
+
+    def test_recorded_figure_shows_age_and_goes_stale_after_reset(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.set("cursor", 95.0, "weekly", "2099-01-02")
+        r = ac.recorded_rows()[0]
+        self.assertEqual((r["agent"], r["pct"], r["source"], r["date_only"]), ("cursor", 95.0, "recorded", True))
+        self.assertFalse(ac.is_stale(r))
+        self.assertIn("weekly 95%", ac.usage_guard(self.c, "cursor")[0])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.set("cursor", 95.0, "weekly", "2020-01-02")
+        self.assertTrue(ac.is_stale(ac.recorded_rows()[0]))
+        self.assertEqual(ac.usage_guard(self.c, "cursor"), (None, None))
+
+    def test_recorded_without_reset_expires_after_its_window(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.set("cursor", 90.0, "5h")
+        r = ac.recorded_rows()[0]
+        self.assertAlmostEqual(r["expires"] - r["asof"].timestamp(), 5 * 3600, delta=1)
+        self.assertFalse(ac.is_stale(r))
+        self.assertTrue(ac.is_stale(r, r["expires"] + 1))
+
+    def test_set_validates_input(self):
+        for pct, resets in ((101, None), (-1, None), (50, "tomorrow")):
+            with self.assertRaises(SystemExit):
+                self.set("cursor", pct, "weekly", resets)
+        Path(self.home, "usage.json").write_text("{broken")
+        with self.assertRaises(SystemExit) as e:
+            self.set("cursor", 50)
+        self.assertIn("not valid JSON", str(e.exception))
+        self.assertEqual(Path(self.home, "usage.json").read_text(), "{broken")
+
+    def test_guard_thresholds_and_config(self):
+        self.add_run("r1", [self.event(0.79, 0.1)])
+        self.assertEqual(ac.usage_guard(self.c, "claude"), (None, None))
+        self.add_run("r1", [self.event(0.80, 0.1)])
+        block, warn = ac.usage_guard(self.c, "claude")
+        self.assertIsNone(block); self.assertIn("5h 80%", warn)
+        self.add_run("r1", [self.event(0.95, 0.1)])
+        block, warn = ac.usage_guard(self.c, "claude")
+        self.assertIn("5h 95%", block); self.assertIsNone(warn)
+        self.c.update(usage_warn=50, usage_block=99)
+        block, warn = ac.usage_guard(self.c, "claude")
+        self.assertIsNone(block); self.assertIn("5h 95%", warn)
+
+    def test_a_window_that_already_reset_does_not_count(self):
+        self.add_run("r1", [self.event(0.99, 0.99, reset=int(time.time()) - 60)])
+        self.assertEqual(ac.usage_guard(self.c, "claude"), (None, None))
+
+    def test_codex_uses_the_same_thresholds(self):
+        home = tempfile.mkdtemp()
+        d = Path(home, "sessions/2026/11/11"); d.mkdir(parents=True)
+        lim = {"primary": {"used_percent": 82.0, "resets_at": self.future}, "secondary": {"used_percent": 96.0, "resets_at": self.future}}
+        Path(d, "rollout-a.jsonl").write_text(json.dumps({"payload": {"rate_limits": lim}}) + "\n")
+        c = {"agents": {"cx": {"env": {"CODEX_HOME": "{home}"}, "defaults": {"home": home}}}}
+        block, warn = ac.usage_guard(c, "cx")
+        self.assertIn("weekly 96%", block); self.assertIn("5h 82%", warn)
+
+    def launch(self, force, agent="cursor"):
+        Path(self.home, "config.json").write_text(json.dumps({"agents": {"cursor": {
+            "cmd": [sys.executable, "-c", "pass"], "stdin": None, "env": {}, "defaults": {}}}}))
+        brief = Path(self.home, "b.md"); brief.write_text("x")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ac.cmd_launch(type("A", (), dict(name="g1", agent=agent, brief=str(brief), dir=tempfile.mkdtemp(), model=None,
+                                             effort=None, home=None, branch="b", force=force)))
+        return err.getvalue()
+
+    def test_launch_warns_refuses_and_force_overrides(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.set("cursor", 85.0, "weekly", "2099-01-02")
+        self.assertIn("warning: cursor is at weekly 85%", self.launch(False))
+        ac.RUNS.joinpath("g1.json").unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.set("cursor", 96.0, "weekly", "2099-01-02")
+        with self.assertRaises(SystemExit) as e:
+            self.launch(False)
+        self.assertIn("weekly 96%", str(e.exception)); self.assertIn("--force", str(e.exception))
+        self.assertFalse(ac.RUNS.joinpath("g1.json").exists())
+        self.assertIn("warning: cursor is at weekly 96%", self.launch(True))
+        self.assertEqual(ac.load("g1")["agent"], "cursor")
+
+    def test_cli_usage_set_then_table(self):
+        env = dict(os.environ, AIRBOSS_HOME=self.home)
+        cmd = [sys.executable, str(HERE / "airboss")]
+        s = subprocess.run(cmd + ["usage", "set", "cursor", "95", "--window", "weekly", "--resets", "2099-11-28",
+                                  "--note", "plan"], env=env, capture_output=True, text=True)
+        self.assertEqual(s.returncode, 0, s.stderr)
+        u = subprocess.run(cmd + ["usage"], env=env, capture_output=True, text=True)
+        self.assertEqual(u.returncode, 0, u.stderr)
+        self.assertIn("cursor", u.stdout); self.assertIn("95%", u.stdout); self.assertIn("11-28", u.stdout)
+        self.assertIn("recorded", u.stdout)
+
+
 class QueueLockTest(unittest.TestCase):
     def test_second_queue_waits_for_the_first(self):
         home = tempfile.mkdtemp()
