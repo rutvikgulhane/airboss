@@ -33,7 +33,7 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | Parallel branches each added "the next" Flyway migration, and the numbers collided | `queue` gives a branch's **new** migrations the next free numbers above the base's highest at merge time (placeholders like V90 are compacted, so there are no gaps), by exact file name, and moves test pins (`target("N")`) only in files the branch changed |
 | A headless agent died on one refused shell command and still reported `SUCCESS` | `status` and `wait` show `denied` for Antigravity runs that ended on a refused command |
 | Leftover test databases filled the disk and broke a deploy | `disk` lists stopped containers and unused volumes next to free space |
-| A Codex account ran out of its weekly limit mid-slice | `usage` shows each Codex account's 5-hour and weekly %, and tokens per agent; `launch` refuses a Codex account at 80% or more of a live window (`--force` overrides) |
+| A Codex account ran out of its weekly limit mid-slice, and a Cursor or Claude Code account was nearly out without anyone seeing it | `usage` shows one table of every agent's current 5-hour, weekly or other window: Codex from its own snapshots, Claude Code from the rate-limit events in its run logs, and tools that publish nothing (Cursor, Antigravity, custom) from figures you record with `usage set`. `launch` warns at `usage_warn` (default 80%) and refuses at `usage_block` (default 95%) for any agent with a known current figure (`--force` overrides the refusal) |
 | A PR's head moved while CI ran | `queue` refuses to merge unless the head is the commit CI tested |
 | A queue runs through CI and the merge, long enough that the shell which started it is killed at its time limit | `queue --detach` runs it in its own session and returns; the state file and log live in `~/.airboss/queue/`. `queue status` and `wait queue` follow it |
 | A PR was queued ahead of a later PR that already contains its commits, and the queue stopped on a merge conflict the later PR had already resolved | `queue` skips it (`contained in #N; lands with it`), merges the later PR, and reports whether GitHub marked the earlier one merged. It does not force-merge or close the skipped PR |
@@ -69,7 +69,8 @@ airboss queue  status                                               # every queu
 airboss deploy status                                               # last successful deploy, PRs merged since, batch ready?
 airboss deploy [--force] [--wait]                                   # trigger the deploy workflow on `ref`; --wait prints the jobs' result
 airboss disk                                                        # free space, stopped containers, unused volumes
-airboss usage [--days 7]                                            # Codex limits per account and per run (% points of 5h/weekly used), tokens per agent
+airboss usage [--days 7]                                            # limits table for every agent, tokens per agent, Codex % points per run
+airboss usage set AGENT PERCENT [--window 5h|daily|weekly|monthly] [--resets YYYY-MM-DD[THH:MM]] [--note TEXT]
 ```
 
 `queue` stops at the first problem: a merge conflict (it names the files), a red CI run (it prints the failing tests), or a moved head. Fix the problem and rerun it with the remaining PRs.
@@ -81,6 +82,16 @@ Before it works on a PR, if that PR's head commit is already in a later PR in th
 `status` hides runs that finished more than 24 hours ago and ends with a count of what it hid. `--all` shows every run, `--active` only the running ones. Runs that belong to a fix round are grouped under the first name, with their round and verdict (and the verdict note, if any) shown. Rounds and verdicts are bookkeeping in the run file; airboss takes no git action for them. `launch --fix-of PREV` numbers the new run (round 2, 3, …) and links it to `PREV`. Its verdict is `--verdict`, else the one already recorded on `PREV`, else `FIX`.
 
 `deploy` is for teams that merge one PR at a time but deploy in batches through a manual workflow. It needs the `deploy` config section below; without it the command prints how to add one. `deploy status` finds the last successful run of the deploy workflow on `ref` and lists the PRs merged to `ref` since that run's head commit (from the first-parent history: merge commits and squash commits that carry a PR number). `deploy` refuses when nothing merged since the last deploy (`--force` overrides), triggers the workflow on `ref`, and finds its own run: a new `workflow_dispatch` run on `ref`, created after the request, not one that was already listed. `--wait` blocks until the run completes, prints each job's result and exits non-zero unless it succeeded.
+
+`usage` prints one table: agent or account, window, used %, resets, source, and how old the figure is. Sources:
+
+- `snapshot`: Codex's own session files, per `CODEX_HOME`.
+- `run log`: the newest `rate_limit_event` in the stream-json logs of that Claude Code account's runs (the account is the run's `--home`, i.e. `CLAUDE_CONFIG_DIR`; each distinct home is its own row). It carries the 5-hour and weekly utilisation and reset time. "As of" is when that log was last written, so an account with no recent run shows an old figure. If an event has only a status, the table shows that, and a rejected status counts as at the limit. Nothing is read from the config directory itself, and no tokens or keys are printed.
+- `recorded`: a figure you set by hand for a tool that publishes none, stored with a timestamp in `~/.airboss/usage.json`: `airboss usage set cursor 95 --window weekly --resets 2026-11-28 --note "plan quota"`. `--window` defaults to `weekly`. `--resets` is UTC, and a bare date means the start of that day. A recorded figure is marked stale once its reset time passes, or, with no `--resets`, once a window's length (5 h, 1 day, 7 days, 31 days) has passed since it was recorded. Setting the same agent and window again replaces it.
+
+A window that has already reset, or a stale figure, is shown as such and ignored by `launch`.
+
+`launch` checks the agent it starts (and the account in `--home`): at `usage_warn` or more it prints a warning and goes ahead, at `usage_block` or more it refuses, and `--force` launches anyway. Codex, Claude Code and recorded figures all follow the same two thresholds.
 
 ## Config: `~/.airboss/config.json`
 
@@ -94,6 +105,8 @@ Before it works on a PR, if that PR's head commit is already in a later PR in th
   "migration_test_dir": "backend/src/test",
   "max_load": 8.0,
   "wait_for_idle_machine": false,
+  "usage_warn": 80,
+  "usage_block": 95,
   "deploy": {"workflow": "deploy.yml", "ref": "main", "batch": 5},
   "agents": {
     "codex": {"defaults": {"model": "gpt-6.1-sol", "effort": "medium"}}
@@ -103,6 +116,7 @@ Before it works on a PR, if that PR's head commit is already in a later PR in th
 
 - `queue` assumes CI is a `workflow_dispatch` workflow that takes the PR number and head SHA, run from the base branch. That keeps secrets and runner code on the trusted branch. Leave `migration_dir` empty to skip renumbering.
 - `wait_for_idle_machine` (default false) makes `queue` wait, before it dispatches CI and again after a merge, until this workflow has no run in progress and the 1-minute load is below `max_load`. Set it when CI runs on self-hosted runners on this same machine, so a queue does not start a job while the machine is busy. With hosted runners the load here says nothing about CI, and waiting for it only delays the queue.
+- `usage_warn` (default 80) and `usage_block` (default 95): the percentages of a known current limit window at which `launch` warns and refuses. `--force` overrides the refusal.
 - `deploy` is optional. `workflow` is the manual (`workflow_dispatch`) deploy workflow file, `ref` the branch it deploys, `batch` (default 5) how many merged PRs make a deploy worthwhile. It is separate from the CI `workflow` above, and `queue` never triggers it.
 - Agents are command templates. The placeholders are `{model}`, `{effort}`, `{home}`, `{dir}`, `{brief}` (a path) and `{brief_text}` (the contents). Set `stdin: "brief"` to pipe the brief to the agent.
 
@@ -118,7 +132,7 @@ Before it works on a PR, if that PR's head commit is already in a later PR in th
 python3 -m unittest -v test_airboss
 ```
 
-The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials), `launch` with a dummy agent, the 24-hour `status` view, fix rounds and verdicts, `deploy` (merged-since from a temp git repo, run lookup, refusal, `--wait`) with `gh` faked, detached queues, stacked PRs, and the idle-machine switch.
+The tests cover renumbering (collisions, two files with the same prefix, already-higher numbers, test pins), the run registry (dead or live PIDs, Antigravity denials), `launch` with a dummy agent, the 24-hour `status` view, fix rounds and verdicts, limit figures (Claude Code rate-limit events, recorded figures and their staleness, the launch thresholds and `--force`), `deploy` (merged-since from a temp git repo, run lookup, refusal, `--wait`) with `gh` faked, detached queues, stacked PRs, and the idle-machine switch.
 
 ## Formerly agentctl
 

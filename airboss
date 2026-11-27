@@ -13,7 +13,9 @@ Commands:
   queue  [--detach] PR [PR...]                                        (update from base, renumber, CI, merge; stop on failure)
   queue  status                                                       (every queue: running, done or stopped)
   deploy [status] [--force] [--wait]                                  (batched deploys: what merged since the last one; trigger one)
-  usage  [--days 7]                                                   (Codex limits per account, tokens per agent)
+  usage  [--days 7]                                                   (current limit use of every agent, tokens per agent)
+  usage  set AGENT PERCENT [--window 5h|daily|weekly|monthly] [--resets YYYY-MM-DD[THH:MM]] [--note TEXT]
+                                                                      (record a figure for a tool that publishes none)
   disk                                                                (disk, leftover containers and volumes)
 Config: ~/.airboss/config.json (see README).
 """
@@ -42,6 +44,8 @@ DEFAULTS = {
     "max_load": 8.0,                               # with wait_for_idle_machine, stay under this 1-minute load
     "wait_for_idle_machine": False,                # on when CI runs on self-hosted runners on this machine
     "max_running": 2,                              # delegates at once (launch --force overrides)
+    "usage_warn": 80,                              # launch warns at this % of a known current limit window
+    "usage_block": 95,                             # launch refuses at this % (--force overrides)
     "agents": {
         "codex": {"cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}",
                            "-s", "danger-full-access", "-C", "{dir}", "-"],
@@ -161,9 +165,12 @@ def cmd_launch(a):
         fix_verdict = fix_verdict or (prev.get("verdict") if prev.get("verdict") in ("FIX", "REDO") else "FIX")
     elif fix_verdict:
         sys.exit("--verdict only makes sense together with --fix-of PREV")
-    warn = codex_warning(c, a.agent)
-    if warn and not a.force:
-        sys.exit(f"{warn}; the run would likely stop mid-slice (use --force to launch anyway)")
+    block, warn = usage_guard(c, a.agent, a.home or spec.get("defaults", {}).get("home"))
+    if block and not a.force:
+        sys.exit(f"{block}; the run would likely stop mid-slice (use --force to launch anyway)")
+    for msg in (block, warn):
+        if msg:
+            print(f"warning: {msg}", file=sys.stderr)
     brief = Path(a.brief).expanduser().resolve()
     d = str(Path(a.dir).expanduser().resolve())
     vals = dict(spec.get("defaults", {}))
@@ -188,6 +195,8 @@ def cmd_launch(a):
     run = {"name": a.name, "agent": a.agent, "model": vals.get("model"), "pid": p.pid, "brief": str(brief),
            "dir": d, "branch": a.branch or git_branch(d), "log": str(log), "started": now(),
            "status": "running", "notes": []}
+    if vals.get("home"):
+        run["home"] = vals["home"]
     if prev:
         run.update({"round": prev.get("round", 1) + 1, "prev": prev["name"], "round_verdict": fix_verdict})
         if prev.get("verdict_note"):
@@ -1124,16 +1133,277 @@ def codex_homes(c):
     return homes
 
 
-def cmd_usage(a):
-    c = cfg()
-    print("Codex accounts (latest snapshot Codex recorded):")
-    for name, home in codex_homes(c).items():
-        lim, seen = codex_limits(home)
-        if not lim:
-            print(f"  {name:8} no rate-limit snapshot yet")
+WINDOW_HOURS = {"5h": 5, "daily": 24, "weekly": 24 * 7, "monthly": 24 * 31}
+
+
+def usage_file():
+    return HOME / "usage.json"
+
+
+def load_recorded():
+    """Figures recorded by hand: {agent: {window: {percent, at, resets, note}}}. A damaged file reads as empty."""
+    try:
+        data = json.loads(usage_file().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_resets(text):
+    """YYYY-MM-DD[THH:MM] (UTC) -> epoch seconds. A bare date means the start of that day."""
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            pass
+    raise ValueError(f"bad --resets {text!r}; use YYYY-MM-DD or YYYY-MM-DDTHH:MM (UTC)")
+
+
+def cmd_usage_set(a):
+    if not 0 <= a.percent <= 100:
+        sys.exit("PERCENT must be between 0 and 100")
+    if a.resets:
+        try:
+            parse_resets(a.resets)
+        except ValueError as e:
+            sys.exit(str(e))
+    p = usage_file()
+    if p.exists():
+        try:
+            data = json.loads(p.read_text())
+        except ValueError:
+            sys.exit(f"{p} is not valid JSON; fix or remove it first")
+    else:
+        data = {}
+    entry = {"percent": a.percent, "at": now()}
+    if a.resets:
+        entry["resets"] = a.resets
+    if a.note:
+        entry["note"] = a.note
+    data.setdefault(a.agent, {})[a.window] = entry
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(".usage.json.tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(p)
+    print(f"recorded {a.agent}: {a.percent:g}% {a.window}" + (f", resets {a.resets}" if a.resets else ""))
+
+
+def ago(ts):
+    secs = max(0, int(datetime.now(timezone.utc).timestamp() - ts))
+    if secs < 90:
+        return "just now"
+    if secs < 5400:
+        return f"{secs // 60} min ago"
+    if secs < 86400 * 2:
+        return f"{round(secs / 3600)} h ago"
+    return f"{secs // 86400} d ago"
+
+
+def fmt_time(ts, date_only=False):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%m-%d" if date_only else "%m-%d %H:%M UTC")
+
+
+def tail_lines(path, size=2_000_000):
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        n = f.tell()
+        f.seek(max(0, n - size))
+        return f.read().decode(errors="replace").splitlines()
+
+
+def claude_limits(log):
+    """Latest rate-limit event in one Claude Code stream-json log: {window: (percent or None, resets, status)}.
+
+    Claude Code emits {"type":"rate_limit_event","rate_limit_info":{"status", "resetsAt", "rateLimitType",
+    "unifiedWindows":{"five_hour"|"seven_day":{"utilization" (0-1), "resetsAt", "status"}}}}. Older or sparser
+    events carry only a status, which is kept so a rejected window still counts."""
+    try:
+        lines = tail_lines(log)
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if '"rate_limit_event"' not in line or not line.startswith("{"):
             continue
-        print(f"  {name:8} 5-hour {window(lim.get('primary'))}  weekly {window(lim.get('secondary'))}"
-              f"  [as of {seen.strftime('%m-%d %H:%M UTC')}]")
+        try:
+            info = json.loads(line).get("rate_limit_info") or {}
+        except ValueError:
+            continue
+        wins = {}
+        for key, label in (("five_hour", "5h"), ("seven_day", "weekly")):
+            w = (info.get("unifiedWindows") or {}).get(key)
+            if isinstance(w, dict):
+                u = w.get("utilization")
+                wins[label] = (u * 100 if isinstance(u, (int, float)) else None, w.get("resetsAt"), w.get("status"))
+        label = {"five_hour": "5h", "seven_day": "weekly"}.get(info.get("rateLimitType"))
+        if label and label not in wins:
+            u = info.get("utilization")
+            wins[label] = (u * 100 if isinstance(u, (int, float)) else None, info.get("resetsAt"), info.get("status"))
+        if wins:
+            return wins
+    return None
+
+
+def norm_home(h):
+    return str(Path(h).expanduser()) if h else ""
+
+
+def limit_kind(spec):
+    env = spec.get("env", {})
+    return "codex" if "CODEX_HOME" in env else "claude" if "CLAUDE_CONFIG_DIR" in env else None
+
+
+def run_records():
+    out = []
+    for p in sorted(RUNS.glob("*.json")) if RUNS.exists() else []:
+        try:
+            out.append(json.loads(p.read_text()))
+        except ValueError:
+            pass
+    return out
+
+
+def row(agent, home, default_home, window, pct, resets, source, asof, status=None, note=None, expires=None, date_only=False):
+    label = agent if not home or norm_home(home) == norm_home(default_home) else f"{agent} ({home.replace(str(Path.home()), '~')})"
+    return {"label": label, "agent": agent, "home": home, "window": window, "pct": pct, "resets": resets,
+            "source": source, "asof": asof, "status": status, "note": note, "date_only": date_only,
+            "expires": resets if expires is None else expires}
+
+
+def account_rows(c, agent, home, runs):
+    """Snapshot rows (Codex) or run-log rows (Claude Code) for one agent account; one placeholder row if none yet."""
+    spec = c.get("agents", {}).get(agent, {})
+    default_home = spec.get("defaults", {}).get("home")
+    home = home or default_home
+    kind = limit_kind(spec)
+    rows = []
+    if kind == "codex" and home:
+        lim, seen = codex_limits(home)
+        for key, label in (("primary", "5h"), ("secondary", "weekly")):
+            w = (lim or {}).get(key)
+            if w:
+                rows.append(row(agent, home, default_home, label, w.get("used_percent"), w.get("resets_at"), "snapshot", seen))
+    elif kind == "claude" and home:
+        mine = [r for r in runs if r.get("agent") == agent and norm_home(r.get("home") or default_home) == norm_home(home)
+                and r.get("log")]
+        def mtime(r):
+            try:
+                return os.stat(r["log"]).st_mtime
+            except OSError:
+                return 0
+        for r in sorted(mine, key=mtime, reverse=True)[:30]:
+            wins = claude_limits(r["log"])
+            if wins:
+                seen = datetime.fromtimestamp(mtime(r), timezone.utc)
+                for label, (pct, resets, status) in wins.items():
+                    rows.append(row(agent, home, default_home, label, pct, resets, "run log", seen, status=status))
+                break
+    if not rows and kind:
+        rows.append(row(agent, home, default_home, "-", None, None, "no data yet", None))
+    return rows
+
+
+def recorded_rows(agent=None):
+    rows = []
+    for ag, wins in load_recorded().items():
+        if agent and ag != agent or not isinstance(wins, dict):
+            continue
+        for w, e in wins.items():
+            try:
+                at = datetime.strptime(e["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                resets = parse_resets(e["resets"]) if e.get("resets") else None
+                pct = float(e["percent"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            expires = resets if resets is not None else at.timestamp() + WINDOW_HOURS.get(w, 24 * 7) * 3600
+            rows.append(row(ag, None, None, w, pct, resets, "recorded", at, note=e.get("note"), expires=expires,
+                            date_only=bool(e.get("resets")) and "T" not in e["resets"]))
+    return rows
+
+
+def limit_rows(c, agent=None, home=None):
+    """Every known limit figure, for one agent (and account home) or all of them."""
+    runs = run_records()
+    rows = []
+    agents = c.get("agents", {})
+    for name in ([agent] if agent else list(agents)):
+        spec = agents.get(name, {})
+        if not limit_kind(spec):
+            continue
+        default = spec.get("defaults", {}).get("home")
+        homes = [home or default] if agent else [default] + [r["home"] for r in runs if r.get("agent") == name and r.get("home")]
+        seen = []
+        for h in homes:
+            if h and norm_home(h) not in seen:
+                seen.append(norm_home(h))
+                rows += account_rows(c, name, h, runs)
+    return rows + recorded_rows(agent)
+
+
+def is_stale(r, ts=None):
+    ts = ts or datetime.now(timezone.utc).timestamp()
+    return r["expires"] is not None and r["expires"] <= ts
+
+
+def usage_guard(c, agent, home=None):
+    """(block message, warn message) from current figures for this agent; None where nothing applies."""
+    warn_at, block_at = c.get("usage_warn", 80), c.get("usage_block", 95)
+    blocks, warns = [], []
+    for r in limit_rows(c, agent, home):
+        if is_stale(r):
+            continue
+        age = f"{r['source']}, {ago(r['asof'].timestamp())}" if r["asof"] else r["source"]
+        if r["pct"] is None:
+            if r["status"] == "rejected":
+                blocks.append(f"{r['window']} limit reached ({age})")
+        elif r["pct"] >= block_at:
+            blocks.append(f"{r['window']} {r['pct']:.0f}% ({age})")
+        elif r["pct"] >= warn_at:
+            warns.append(f"{r['window']} {r['pct']:.0f}% ({age})")
+    pre = f"{agent} is at "
+    return (pre + ", ".join(blocks) + f" of its limit (usage_block {block_at}%)" if blocks else None,
+            pre + ", ".join(warns) + f" of its limit (usage_warn {warn_at}%)" if warns else None)
+
+
+def codex_warning(c, agent):
+    """Kept for compatibility: the guard's message when any current window is at usage_warn or more."""
+    block, warn = usage_guard(c, agent)
+    return block or warn
+
+
+def print_table(rows):
+    now_ts = datetime.now(timezone.utc).timestamp()
+    out = []
+    for r in rows:
+        stale = is_stale(r, now_ts)
+        if r["pct"] is not None:
+            used = f"{r['pct']:.0f}%"
+        else:
+            used = "limited" if r["status"] == "rejected" else "-"
+        if stale:
+            used += " (stale)" if r["source"] == "recorded" else " (reset since)"
+        resets = fmt_time(r["resets"], r["date_only"]) if r["resets"] else "-"
+        asof = ago(r["asof"].timestamp()) if r["asof"] else "-"
+        src = r["source"] + (f" · {r['note']}" if r["note"] else "")
+        out.append((r["label"], r["window"], used, resets, src, asof))
+    head = ("agent/account", "window", "used", "resets", "source", "as of")
+    w = [max(len(str(x[i])) for x in out + [head]) for i in range(6)]
+    for x in [head] + out:
+        print("  " + "  ".join(str(v).ljust(w[i]) for i, v in enumerate(x)).rstrip())
+
+
+def cmd_usage(a):
+    if getattr(a, "usage_cmd", None) == "set":
+        return cmd_usage_set(a)
+    c = cfg()
+    rows = limit_rows(c)
+    print("Limits (latest known figure per window):")
+    if rows:
+        print_table(rows)
+    have = {r["agent"] for r in rows if r["source"] == "recorded" or r["pct"] is not None or r["status"]}
+    missing = [n for n in c["agents"] if n not in have]
+    if missing:
+        print(f"  no figure for: {', '.join(missing)}; if the tool shows its quota, record it with "
+              "'airboss usage set AGENT PERCENT [--window 5h|daily|weekly|monthly] [--resets YYYY-MM-DD]'")
     since = (datetime.now(timezone.utc) - timedelta(days=a.days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = {}
     for p in sorted(RUNS.glob("*.json")) if RUNS.exists() else []:
@@ -1159,19 +1429,6 @@ def cmd_usage(a):
             pts = lambda v: f"+{v:g}" if isinstance(v, (int, float)) else v
             use = f"5h {pts(u['5h'])}  weekly {pts(u['weekly'])}  (weekly now {u['weekly_now']:.0f}%)" if u else "no snapshot"
             print(f"  {r['started'][5:16]}  {r['agent']:7} {r['name']:22} {(t or 0):>10,} tokens  {use}")
-    print("\nNot visible here: agy and Cursor quota (no limit is published; see the vendor dashboards).")
-
-
-def codex_warning(c, agent):
-    home = codex_homes(c).get(agent)
-    if not home:
-        return None
-    lim, _ = codex_limits(home)
-    if not lim:
-        return None
-    hot = [f"{label} {w['used_percent']:.0f}%" for label, w in (("5-hour", lim.get("primary")), ("weekly", lim.get("secondary")))
-           if w and w.get("used_percent", 0) >= 80 and w.get("resets_at", 0) > datetime.now(timezone.utc).timestamp()]
-    return f"{agent} is at {', '.join(hot)} of its limit" if hot else None
 
 
 def cmd_disk(a):
@@ -1193,7 +1450,7 @@ def main():
     l = s.add_parser("launch")
     l.add_argument("name"); l.add_argument("--agent", required=True); l.add_argument("--brief", required=True)
     l.add_argument("--dir", required=True); l.add_argument("--model"); l.add_argument("--effort"); l.add_argument("--home")
-    l.add_argument("--branch"); l.add_argument("--force", action="store_true", help="ignore max_running and the Codex limit check")
+    l.add_argument("--branch"); l.add_argument("--force", action="store_true", help="ignore max_running and the usage_block check")
     l.add_argument("--fix-of", metavar="PREV", help="this run is the next review round of run PREV (same branch)")
     l.add_argument("--verdict", choices=["FIX", "REDO"], help="the verdict that caused this round (default: PREV's, else FIX)")
     l.set_defaults(fn=cmd_launch)
@@ -1221,6 +1478,12 @@ def main():
     q.set_defaults(fn=cmd_queue)
     k = s.add_parser("disk"); k.set_defaults(fn=cmd_disk)
     u = s.add_parser("usage"); u.add_argument("--days", type=int, default=7); u.set_defaults(fn=cmd_usage)
+    us = u.add_subparsers(dest="usage_cmd")
+    sv = us.add_parser("set", help="record a figure for a tool that publishes none")
+    sv.add_argument("agent"); sv.add_argument("percent", type=float)
+    sv.add_argument("--window", choices=list(WINDOW_HOURS), default="weekly")
+    sv.add_argument("--resets", metavar="YYYY-MM-DD[THH:MM]", help="when the window resets (UTC); the figure is stale after that")
+    sv.add_argument("--note")
     a = p.parse_args()
     a.fn(a)
 
