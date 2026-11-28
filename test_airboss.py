@@ -1160,3 +1160,151 @@ class QueueDetachTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StopDrainIdleTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        ac.HOME = Path(self.home); ac.RUNS = ac.HOME / "runs"
+        # A run that starts a child of its own: stop must take the whole group down.
+        Path(self.home, "config.json").write_text(json.dumps({"repo": self.home, "agents": {
+            "sleepy": {"cmd": ["sh", "-c", "sleep 60 & sleep 60"], "env": {}},
+            "stubborn": {"cmd": [sys.executable, "-c",
+                                 "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+                         "env": {}}}}))
+        self.brief = Path(self.home, "brief.md"); self.brief.write_text("x")
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        for p in ac.RUNS.glob("*.json") if ac.RUNS.exists() else []:
+            r = json.loads(p.read_text())
+            if r["status"] == "running":
+                g, ps = ac.run_pids(r)
+                ac.signal_run(g, ps, 9)
+
+    def launch(self, name, agent="sleepy", force=False):
+        args = type("A", (), dict(name=name, agent=agent, brief=str(self.brief), dir=self.home, model=None,
+                                  effort=None, home=None, branch=None, force=force))
+        ac.cmd_launch(args)
+
+    def quiet(self, fn, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                fn(*args)
+                code = 0
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 1
+        return code, out.getvalue()
+
+    def test_stop_ends_the_run_and_its_children_and_marks_it(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.launch("s1")
+        run = ac.load("s1")
+        child = subprocess.run(["pgrep", "-g", str(run["pid"])], capture_output=True, text=True).stdout.split()
+        self.assertGreaterEqual(len(child), 2)  # the shell and its background sleep
+        code, out = self.quiet(ac.cmd_stop, type("A", (), dict(name="s1", grace=5)))
+        self.assertEqual(code, 0)
+        self.assertIn("stopped s1", out)
+        run = ac.load("s1")
+        self.assertEqual((run["status"], run["stopped_by"]), ("stopped", "you"))
+        self.assertFalse(any(ac.alive(int(p)) for p in child))
+        code, out = self.quiet(ac.cmd_status, type("A", (), dict(active=False, all=True)))
+        self.assertIn("stopped (by you)", out)
+
+    def test_stop_kills_after_the_grace_period_when_sigterm_is_ignored(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.launch("s2", agent="stubborn")
+        time.sleep(0.5)  # let it install the SIGTERM handler
+        code, out = self.quiet(ac.cmd_stop, type("A", (), dict(name="s2", grace=0.5)))
+        self.assertIn("killed after", out)
+        self.assertEqual(ac.load("s2")["status"], "stopped")
+        self.assertFalse(ac.alive(ac.load("s2")["pid"]))
+
+    def test_stop_refuses_a_run_that_is_not_running(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.launch("s3")
+        self.quiet(ac.cmd_stop, type("A", (), dict(name="s3", grace=5)))
+        with self.assertRaises(SystemExit) as e:
+            ac.cmd_stop(type("A", (), dict(name="s3", grace=5)))
+        self.assertIn("not running", str(e.exception))
+
+    def test_drain_refuses_launches_until_off_and_force_overrides(self):
+        code, out = self.quiet(ac.cmd_drain, type("A", (), dict(action=None, land=False, wait=False)))
+        self.assertEqual(code, 0)  # nothing running: drained at once
+        self.assertIn(ac.SAFE_LINE, out)
+        with self.assertRaises(SystemExit) as e:
+            self.launch("d1")
+        self.assertIn("draining", str(e.exception))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.launch("d2", force=True)
+        self.assertEqual(ac.load("d2")["status"], "running")
+        code, out = self.quiet(ac.cmd_drain, type("A", (), dict(action=None, land=False, wait=False)))
+        self.assertEqual(code, 1)
+        self.assertIn("run d2 (sleepy) is running", out)
+        self.quiet(ac.cmd_drain, type("A", (), dict(action="off", land=False, wait=False)))
+        self.assertIsNone(ac.drain_state())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.launch("d3")
+
+    def test_idle_exit_codes_for_runs_queues_and_deploys(self):
+        code, out = self.quiet(ac.cmd_idle, type("A", (), dict(quiet=False)))
+        self.assertEqual((code, out.strip()), (0, ac.SAFE_LINE))
+        q = ac.new_queue([5]); q["pid"] = os.getpid(); ac.save_queue(q)  # a live queue process
+        code, out = self.quiet(ac.cmd_idle, type("A", (), dict(quiet=False)))
+        self.assertEqual(code, 1)
+        self.assertIn(f"queue {q['id']} is running", out)
+        ac.write_stop(q, "done", "done")
+        cfgp = Path(self.home, "config.json")
+        c = json.loads(cfgp.read_text()); c["deploy"] = {"workflow": "deploy.yml", "ref": "main"}
+        cfgp.write_text(json.dumps(c))
+        real = ac.sh
+        self.addCleanup(lambda: setattr(ac, "sh", real))
+        ac.sh = lambda args, **k: json.dumps([{"databaseId": 9, "status": "in_progress"}])
+        code, out = self.quiet(ac.cmd_idle, type("A", (), dict(quiet=False)))
+        self.assertEqual(code, 1)
+        self.assertIn("deploy run 9 is in_progress", out)
+        def broken(args, **k):
+            raise SystemExit("command failed (1): gh run list\nHTTP 401: Bad credentials")
+        ac.sh = broken
+        code, out = self.quiet(ac.cmd_idle, type("A", (), dict(quiet=False)))
+        self.assertEqual(code, 2)  # unknown is not idle
+        self.assertIn("could not check deploys", out)
+
+
+class GhRetryTest(unittest.TestCase):
+    def setUp(self):
+        self._run, self._sleep = ac.subprocess.run, ac.time.sleep
+        self.addCleanup(lambda: (setattr(ac.subprocess, "run", self._run), setattr(ac.time, "sleep", self._sleep)))
+        ac.time.sleep = lambda s: None
+
+    def fake(self, results):
+        calls = []
+        def run(args, **k):
+            calls.append(args)
+            code, err = results[min(len(calls) - 1, len(results) - 1)]
+            return subprocess.CompletedProcess(args, code, stdout="ok" if code == 0 else "", stderr=err)
+        ac.subprocess.run = run
+        return calls
+
+    def test_a_github_5xx_is_retried(self):
+        calls = self.fake([(1, "HTTP 502: Server Error (https://api.github.com/x)"), (0, "")])
+        self.assertEqual(ac.sh(["gh", "run", "view", "1"]), "ok")
+        self.assertEqual(len(calls), 2)
+
+    def test_a_real_error_is_not_retried(self):
+        calls = self.fake([(1, "HTTP 404: Not Found")])
+        with self.assertRaises(SystemExit):
+            ac.sh(["gh", "run", "view", "1"])
+        self.assertEqual(len(calls), 1)
+
+    def test_retries_give_up_after_the_last_wait(self):
+        calls = self.fake([(1, "HTTP 503: Service Unavailable")])
+        with self.assertRaises(SystemExit):
+            ac.sh(["gh", "run", "view", "1"])
+        self.assertEqual(len(calls), 1 + len(ac.GH_RETRY_WAITS))
+
+    def test_other_commands_are_never_retried(self):
+        calls = self.fake([(1, "HTTP 502: Server Error")])
+        ac.sh(["git", "status"], check=False)
+        self.assertEqual(len(calls), 1)

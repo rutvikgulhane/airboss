@@ -41,6 +41,9 @@ It doesn't orchestrate thinking. The briefs, the reviews and the decisions stay 
 | Waiting for this machine to go idle only delays the queue when CI runs on hosted runners | `wait_for_idle_machine` (default false) turns the load wait back on for self-hosted runners on this same machine. `max_load` is the limit it uses |
 | Merges went one by one through `queue`, but deploys were batched by hand and nothing tracked "merged since the last deploy" | `deploy status` shows the last successful deploy, the PRs merged since, and "batch ready" at your batch size; `deploy` triggers the workflow, finds its own run and can `--wait` for it. `queue` never deploys |
 | `status` printed every run ever recorded to show the two or three live ones | `status` shows running runs plus anything finished in the last 24 h, and says how many older ones are hidden (`--all` shows them) |
+| Stopping for the day meant finding delegate PIDs and killing them by hand, and nothing stopped a new launch while you wound down | `stop NAME` stops one run (its whole process group, SIGTERM then SIGKILL after `--grace`) and marks it `stopped (by you)`. `drain` refuses new launches until `drain off` (`launch --force` overrides), `--land` queues the open PRs whose latest round is APPROVE, and `--wait` blocks until it can say "safe to stop the machine" |
+| A machine that suspends itself when idle could cut a queue or a deploy off halfway | `idle` exits 0 only when no run, queue or deploy is in progress (1 busy, 2 could not check deploys), for a suspend script to ask first |
+| A GitHub 502 during a long wait killed the waiter, and the next step ran on a stale assumption | `gh` calls that fail with a 5xx or a network error are retried three times (5, 15, 30 s) before they count as failed; real errors (404, 401) are not retried |
 | Review rounds lived in naming conventions (`x`, `x-fix1`) and the verdicts in a separate notes file | `launch --fix-of PREV` records the round, `verdict NAME FIX\|REDO\|APPROVE` records the reviewer's call, and `status` groups the rounds under the first name |
 
 ## Agents included
@@ -68,6 +71,10 @@ airboss queue  [--detach] PR [PR...]                                # one at a t
 airboss queue  status                                               # every queue: state, current PR, step, merged, why it stopped
 airboss deploy status                                               # last successful deploy, PRs merged since, batch ready?
 airboss deploy [--force] [--wait]                                   # trigger the deploy workflow on `ref`; --wait prints the jobs' result
+airboss stop   NAME [--grace 10]                                    # stop one run: SIGTERM to its process group, SIGKILL after the grace period
+airboss drain  [--land] [--wait]                                    # refuse new launches; --land queues APPROVE'd open PRs; --wait until safe to stop
+airboss drain  off                                                  # allow launches again
+airboss idle   [-q]                                                 # exit 0 if no run, queue or deploy is in progress; 1 busy; 2 could not check
 airboss disk                                                        # free space, stopped containers, unused volumes
 airboss usage [--days 7]                                            # limits table for every agent, tokens per agent, Codex % points per run
 airboss usage set AGENT PERCENT [--window 5h|daily|weekly|monthly] [--resets YYYY-MM-DD[THH:MM]] [--note TEXT]
@@ -122,7 +129,7 @@ A window that has already reset, or a stale figure, is shown as such and ignored
 
 ## Safety notes
 
-- airboss never kills processes and never force-pushes. It merges only through `gh pr merge` after a green run on the exact head. A PR skipped because a later PR already contains its commits is left for GitHub to mark; airboss only reports that state after the later PR merges.
+- airboss never kills processes on its own and never force-pushes. The one exception is `stop NAME`, which acts only on the run named on the command line: its own process group (each `launch` starts a run in a new session), or for an adopted run just its PID, plus processes holding its log for agents that replace themselves. It merges only through `gh pr merge` after a green run on the exact head. A PR skipped because a later PR already contains its commits is left for GitHub to mark; airboss only reports that state after the later PR merges.
 - Agents run with whatever permissions their own CLI grants. For Antigravity, `--dangerously-skip-permissions` still applies the deny list in `settings.json`, but **only plain prefix rules work** (`command(git push origin dev)`). `command(regex:...)` rules never matched in our tests. Test each deny rule with a harmless probe.
 - Branch protection on the base branch is the real backstop where your GitHub plan allows it.
 
