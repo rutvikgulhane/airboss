@@ -16,6 +16,9 @@ Commands:
   usage  [--days 7]                                                   (current limit use of every agent, tokens per agent)
   usage  set AGENT PERCENT [--window 5h|daily|weekly|monthly] [--resets YYYY-MM-DD[THH:MM]] [--note TEXT]
                                                                       (record a figure for a tool that publishes none)
+  stop   NAME [--grace 10]                                            (stop one named run: SIGTERM its group, SIGKILL after grace)
+  drain  [--land] [--wait] | drain off                                (refuse new launches and wind down; --land queues APPROVE'd PRs)
+  idle   [-q]                                                         (exit 0 only if no run, queue or deploy is in progress)
   disk                                                                (disk, leftover containers and volumes)
 Config: ~/.airboss/config.json (see README).
 """
@@ -85,8 +88,19 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+GH_RETRY_WAITS = (5, 15, 30)  # seconds before each retry of a gh call that failed on GitHub's side
+GH_TRANSIENT = re.compile(r"HTTP 5\d\d|Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out|timed out|"
+                          r"connection reset|TLS handshake|unexpected EOF", re.I)
+
+
 def sh(args, cwd=None, check=True, capture=True):
     r = subprocess.run(args, cwd=cwd, text=True, capture_output=capture)
+    if args and args[0] == "gh" and capture:  # a GitHub 5xx or network blip is retried, a real error is not
+        for wait in GH_RETRY_WAITS:
+            if r.returncode == 0 or not GH_TRANSIENT.search(r.stderr or ""):
+                break
+            time.sleep(wait)
+            r = subprocess.run(args, cwd=cwd, text=True, capture_output=capture)
     if check and r.returncode != 0:
         raise SystemExit(f"command failed ({r.returncode}): {' '.join(args)}\n{r.stderr.strip()}")
     return (r.stdout or "").strip()
@@ -165,6 +179,10 @@ def cmd_launch(a):
         fix_verdict = fix_verdict or (prev.get("verdict") if prev.get("verdict") in ("FIX", "REDO") else "FIX")
     elif fix_verdict:
         sys.exit("--verdict only makes sense together with --fix-of PREV")
+    drain = drain_state()
+    if drain and not a.force:
+        sys.exit(f"airboss is draining (since {drain['since']}): no new launches. "
+                 "'airboss drain off' ends it; --force launches anyway")
     block, warn = usage_guard(c, a.agent, a.home or spec.get("defaults", {}).get("home"))
     if block and not a.force:
         sys.exit(f"{block}; the run would likely stop mid-slice (use --force to launch anyway)")
@@ -344,7 +362,7 @@ def cmd_status(a):
                 idle = f"{int((time.time() - os.path.getmtime(r['log'])) // 60)}m quiet"
             except OSError:
                 pass
-        status = r["status"] + (" (adopted)" if "adopted" in r.get("notes", []) else "")
+        status = r["status"] + (" (adopted)" if "adopted" in r.get("notes", []) else "") + (" (by you)" if r.get("stopped_by") == "you" else "")
         grouped = r["name"] != root or sum(1 for _, x in rows if x == root) > 1
         rnd = f"round {r.get('round', 1)}" + (f" ({r['round_verdict']})" if r.get("round_verdict") else "") if grouped or r.get("round") else ""
         table.append([("  " if r["name"] != root else "") + r["name"], r["agent"], r.get("model") or "", status, rnd,
@@ -1019,6 +1037,190 @@ def cmd_deploy(a):
         sys.exit(1)
 
 
+# ---------------------------------------------------------------- stop / drain / idle
+STOP_GRACE = 10  # seconds between SIGTERM and SIGKILL
+DEPLOY_BUSY = {"queued", "in_progress", "waiting", "requested", "pending"}
+
+
+def drain_path():
+    return HOME / "drain.json"
+
+
+def drain_state():
+    try:
+        return json.loads(drain_path().read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def run_pids(run):
+    """The processes that belong to a run: its process group (launch starts each run in its own session), else its
+    pid, plus anything holding its log for agents that replace their own process."""
+    groups, pids = set(), set()
+    pid = run.get("pid") or 0
+    if pid > 1 and alive(pid):
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = None
+        if pgid == pid and pgid != os.getpgid(0):
+            groups.add(pgid)
+        else:
+            pids.add(pid)
+    if spec_of(run).get("liveness") == "log-holder":
+        target = os.path.realpath(run["log"])
+        for d in os.listdir("/proc"):
+            if not d.isdigit() or int(d) in (os.getpid(), 1):
+                continue
+            try:
+                if any(os.path.realpath(f"/proc/{d}/fd/{fd}") == target for fd in os.listdir(f"/proc/{d}/fd")):
+                    pids.add(int(d))
+            except OSError:
+                continue
+    return groups, pids
+
+
+def signal_run(groups, pids, sig):
+    for g in groups:
+        try:
+            os.killpg(g, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def cmd_stop(a):
+    """The one place airboss kills anything, and only the run named on the command line."""
+    run = refresh(load(a.name))
+    if run["status"] != "running":
+        sys.exit(f"{a.name} is not running ({run['status']}); nothing to stop")
+    groups, pids = run_pids(run)
+    if not groups and not pids:
+        sys.exit(f"{a.name}: no live process found for it")
+    signal_run(groups, pids, signal.SIGTERM)
+    deadline = time.time() + a.grace
+    while time.time() < deadline and run_alive(run):
+        time.sleep(0.2)
+    forced = run_alive(run)
+    if forced:
+        signal_run(*run_pids(run), signal.SIGKILL)
+        for _ in range(25):
+            if not run_alive(run):
+                break
+            time.sleep(0.2)
+    run.update({"status": "stopped", "stopped_by": "you", "ended": now()})
+    run.setdefault("notes", []).append("stopped with SIGKILL after the grace period" if forced else "stopped with SIGTERM")
+    save(run)
+    print(f"stopped {a.name}" + (f" (killed after {a.grace}s)" if forced else ""))
+
+
+def busy_reasons(c=None):
+    """What is still going on: running runs, running queues, deploys in progress. The second value is set when a
+    deploy could not be checked, so a caller never mistakes "could not ask GitHub" for "nothing running"."""
+    c = c or cfg()
+    reasons = []
+    for p in sorted(RUNS.glob("*.json")) if RUNS.exists() else []:
+        try:
+            r = refresh(json.loads(p.read_text()))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if r["status"] == "running":
+            reasons.append(f"run {r['name']} ({r['agent']}) is running")
+    for q in list_queues():
+        q = refresh_queue(q)
+        if q.get("status") == "running":
+            cur = f" at #{q['current']}" if q.get("current") else ""
+            reasons.append(f"queue {q['id']} is running{cur}")
+    d = c.get("deploy") or {}
+    if d.get("workflow") and c.get("repo"):
+        try:
+            out = sh(["gh", "run", "list", "--workflow", d["workflow"], "-L", "10", "--json", "databaseId,status"], cwd=c["repo"])
+            for r in json.loads(out or "[]"):
+                if r.get("status") in DEPLOY_BUSY:
+                    reasons.append(f"deploy run {r['databaseId']} is {r['status']}")
+        except (SystemExit, json.JSONDecodeError) as e:
+            return reasons, f"could not check deploys: {str(e).splitlines()[0]}"
+    return reasons, None
+
+
+SAFE_LINE = "nothing running, no queue, no deploy in progress: safe to stop the machine"
+
+
+def cmd_idle(a):
+    reasons, unknown = busy_reasons()
+    if not a.quiet:
+        for r in reasons:
+            print(r)
+        if unknown:
+            print(unknown)
+        if not reasons and not unknown:
+            print(SAFE_LINE)
+    sys.exit(1 if reasons else 2 if unknown else 0)
+
+
+def approved_open_prs():
+    """Open PRs whose latest review round is APPROVE and that no running queue already holds."""
+    runs = [json.loads(p.read_text()) for p in RUNS.glob("*.json")] if RUNS.exists() else []
+    by_name = {r["name"]: r for r in runs}
+    latest = {}
+    for r in runs:
+        root = root_of(r, by_name)
+        if root not in latest or (r.get("round", 1), r["started"]) > (latest[root].get("round", 1), latest[root]["started"]):
+            latest[root] = r
+    queued = {n for q in list_queues() if refresh_queue(q).get("status") == "running" for n in q.get("prs") or []}
+    prs = []
+    for r in latest.values():
+        if r.get("verdict") != "APPROVE":
+            continue
+        pr = pr_for(r.get("branch")) or ""
+        m = re.match(r"#(\d+) OPEN$", pr)
+        if m and int(m.group(1)) not in queued:
+            prs.append(int(m.group(1)))
+    return sorted(set(prs))
+
+
+def cmd_drain(a):
+    if a.action == "off":
+        if drain_state():
+            drain_path().unlink()
+            print("drain off: launches allowed again")
+        else:
+            print("not draining")
+        return
+    if not drain_state():
+        HOME.mkdir(parents=True, exist_ok=True)
+        drain_path().write_text(json.dumps({"since": now()}))
+        print("draining: new launches are refused ('airboss drain off' undoes it; launch --force overrides)")
+    else:
+        print(f"draining since {drain_state()['since']}")
+    if a.land:
+        prs = approved_open_prs()
+        if prs:
+            print("landing approved PRs: " + " ".join(f"#{n}" for n in prs))
+            queue_detach(prs)
+        else:
+            print("no approved open PRs to land")
+    last = None
+    while True:
+        reasons, unknown = busy_reasons()
+        state = reasons + ([unknown] if unknown else [])
+        if state != last:
+            for r in state:
+                print(f"  {r}", flush=True)
+            last = state
+        if not state:
+            print(SAFE_LINE)
+            return
+        if not a.wait:
+            print("still busy; 'airboss drain --wait' blocks until it is safe to stop")
+            sys.exit(1)
+        time.sleep(30)
+
+
 # ---------------------------------------------------------------- disk
 # ---------------------------------------------------------------- usage
 def codex_limits(home):
@@ -1476,6 +1678,15 @@ def main():
     q.add_argument("--id", help=argparse.SUPPRESS)
     q.add_argument("prs", nargs="*")
     q.set_defaults(fn=cmd_queue)
+    sp = s.add_parser("stop", help="stop one named run (SIGTERM, then SIGKILL after --grace seconds)")
+    sp.add_argument("name"); sp.add_argument("--grace", type=float, default=STOP_GRACE); sp.set_defaults(fn=cmd_stop)
+    dr = s.add_parser("drain", help="refuse new launches and wind down; 'drain off' undoes it")
+    dr.add_argument("action", nargs="?", choices=["off"])
+    dr.add_argument("--land", action="store_true", help="queue the open PRs whose latest round is APPROVE")
+    dr.add_argument("--wait", action="store_true", help="block until nothing is running, queued or deploying")
+    dr.set_defaults(fn=cmd_drain)
+    i = s.add_parser("idle", help="exit 0 only when no run, queue or deploy is in progress (1 busy, 2 unknown)")
+    i.add_argument("--quiet", "-q", action="store_true"); i.set_defaults(fn=cmd_idle)
     k = s.add_parser("disk"); k.set_defaults(fn=cmd_disk)
     u = s.add_parser("usage"); u.add_argument("--days", type=int, default=7); u.set_defaults(fn=cmd_usage)
     us = u.add_subparsers(dest="usage_cmd")
